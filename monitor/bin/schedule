@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Usage: monitor/bin/schedule [start|stop|restart|status]   (default: start)
+# Usage: monitor/bin/schedule [start|stop|restart|status|rotate]   (default: start)
 #
 # Runs monitor/deploy/crontab with supercronic: one static binary, no root, no
 # systemd, so the schedule works on a machine without cron installed.
@@ -11,6 +11,7 @@ BIN="$HOME/.local/bin/supercronic"
 URL="https://github.com/aptible/supercronic/releases/latest/download/supercronic-linux-amd64"
 PIDFILE="$HOME/.local/share/crypto-monitor/supercronic.pid"
 LOG="$DIR/logs/supercronic.log"
+MAX_LOG_BYTES="${MAX_LOG_BYTES:-4194304}"   # 4 MiB per log, one .1 kept beside it
 
 # A recorded pid proves nothing on its own: after a restore it can belong to an
 # unrelated process, and a stopped runner stays a zombie here (this machine's
@@ -90,10 +91,44 @@ stop() {
   echo "killed $pid after waiting 60s for it to finish" >&2
 }
 
+log_size() { stat -c %s "$1" 2>/dev/null || echo 0; }
+
+# Keeps the two logs under MAX_LOG_BYTES by keeping one .1 beside each, so the
+# disk cost is bounded at 2x the cap per log. A poll opens logs/poll.log for the
+# length of its run and closes it, so moving it between runs loses nothing; the
+# runner keeps logs/supercronic.log open, and only its own supervision lines go
+# there, so that one is copied and truncated in place.
+rotate() {
+  local size
+  mkdir -p "$DIR/logs"
+  # The jobs hold logs/poll.lock for a whole run and open poll.log inside it,
+  # so taking the same lock is the only safe way to move the log.
+  exec 9>"$DIR/logs/poll.lock"
+  size="$(log_size "$DIR/logs/poll.log")"
+  if [ "$size" -ge "$MAX_LOG_BYTES" ]; then
+    if flock -n 9; then
+      mv -f "$DIR/logs/poll.log" "$DIR/logs/poll.log.1"
+      : > "$DIR/logs/poll.log"
+      echo "rotated poll.log ($size bytes) to poll.log.1"
+    else
+      echo "poll.log is $size bytes but a run holds the lock; rotating next slot"
+    fi
+  fi
+  exec 9>&-
+
+  size="$(log_size "$LOG")"
+  if [ "$size" -ge "$MAX_LOG_BYTES" ]; then
+    cp -f "$LOG" "$LOG.1"
+    : > "$LOG"
+    echo "rotated supercronic.log ($size bytes) to supercronic.log.1"
+  fi
+}
+
 case "${1:-start}" in
   start) start ;;
   stop) stop ;;
   restart) stop; start ;;
+  rotate) rotate ;;
   status) if running; then echo "running $(cat "$PIDFILE")"; else echo "not running"; exit 1; fi ;;
-  *) echo "usage: $0 [start|stop|restart|status]" >&2; exit 2 ;;
+  *) echo "usage: $0 [start|stop|restart|status|rotate]" >&2; exit 2 ;;
 esac
