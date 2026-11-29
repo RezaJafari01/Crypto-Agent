@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# Usage: monitor/bin/schedule [start|stop|restart|status]   (default: start)
+#
+# Runs monitor/deploy/crontab with supercronic: a single static binary that
+# needs no root, so the schedule works where cron is not installed.
+# Without a crontab file in $HOME, deploy/crontab is the only source.
+set -euo pipefail
+
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+CRONTAB="$DIR/deploy/crontab"
+SUPERCRONIC="${SUPERCRONIC:-$HOME/.local/bin/supercronic}"
+URL="https://github.com/aptible/supercronic/releases/latest/download/supercronic-linux-amd64"
+STATE="$HOME/.local/share/crypto-monitor"
+PIDFILE="$STATE/supercronic.pid"
+LOG="$DIR/logs/supercronic.log"
+
+running() {
+  [ -f "$PIDFILE" ] || return 1
+  local pid
+  pid="$(cat "$PIDFILE")"
+  [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+}
+
+start() {
+  if running; then
+    echo "already running as $(cat "$PIDFILE")"
+    return 0
+  fi
+  if [ ! -x "$SUPERCRONIC" ]; then
+    mkdir -p "$(dirname "$SUPERCRONIC")"
+    echo "fetching supercronic to $SUPERCRONIC"
+    curl -fsSL -o "$SUPERCRONIC" "$URL"
+    chmod +x "$SUPERCRONIC"
+  fi
+  "$SUPERCRONIC" -test "$CRONTAB" >/dev/null
+  mkdir -p "$DIR/logs" "$STATE"
+  MONITOR_DIR="$DIR" setsid nohup "$SUPERCRONIC" -passthrough-logs "$CRONTAB" \
+    >> "$LOG" 2>&1 < /dev/null &
+  echo $! > "$PIDFILE"
+  sleep 1
+  if running; then
+    echo "started $(cat "$PIDFILE") on $CRONTAB"
+  else
+    echo "failed to start; see $LOG" >&2
+    return 1
+  fi
+}
+
+stop() {
+  if running; then
+    kill "$(cat "$PIDFILE")"
+    echo "stopped $(cat "$PIDFILE")"
+  else
+    echo "not running"
+  fi
+  rm -f "$PIDFILE"
+}
+
+case "${1:-start}" in
+  start) start ;;
+  stop) stop ;;
+  restart) stop; start ;;
+  status) if running; then echo "running $(cat "$PIDFILE")"; else echo "not running"; fi ;;
+  *) echo "usage: $0 [start|stop|restart|status]" >&2; exit 2 ;;
+esac
