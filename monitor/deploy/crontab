@@ -1,8 +1,7 @@
 # crypto monitor schedules — run by supercronic (see monitor/bin/schedule)
 #
 #   monitor/bin/schedule start     # install the runner if needed and start it
-#   monitor/bin/schedule stop
-#   monitor/bin/schedule status
+#   monitor/bin/schedule stop | restart | status
 #
 # $MONITOR_DIR is exported by bin/schedule and is this monitor/ directory, so
 # the file works from any checkout without editing paths into it.

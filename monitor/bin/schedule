@@ -1,24 +1,34 @@
 #!/usr/bin/env bash
 # Usage: monitor/bin/schedule [start|stop|restart|status]   (default: start)
 #
-# Runs monitor/deploy/crontab with supercronic: a single static binary that
-# needs no root, so the schedule works where cron is not installed.
-# Without a crontab file in $HOME, deploy/crontab is the only source.
+# Runs monitor/deploy/crontab with supercronic: one static binary, no root, no
+# systemd, so the schedule works on a machine without cron installed.
 set -euo pipefail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CRONTAB="$DIR/deploy/crontab"
-SUPERCRONIC="${SUPERCRONIC:-$HOME/.local/bin/supercronic}"
+BIN="$HOME/.local/bin/supercronic"
 URL="https://github.com/aptible/supercronic/releases/latest/download/supercronic-linux-amd64"
-STATE="$HOME/.local/share/crypto-monitor"
-PIDFILE="$STATE/supercronic.pid"
+PIDFILE="$HOME/.local/share/crypto-monitor/supercronic.pid"
 LOG="$DIR/logs/supercronic.log"
+
+# A recorded pid proves nothing on its own: after a restore it can belong to an
+# unrelated process, and a stopped runner stays a zombie here (this machine's
+# pid 1 is not an init, so nobody reaps it) while still answering kill -0.
+# Trust a pid only while it is alive, not a zombie, and runs our crontab.
+is_runner() {
+  local state
+  state="$(ps -p "$1" -o stat= 2>/dev/null)" || return 1
+  [ -n "$state" ] || return 1
+  case "$state" in Z*) return 1 ;; esac
+  ps -p "$1" -o args= 2>/dev/null | grep -qF -- "$CRONTAB"
+}
 
 running() {
   [ -f "$PIDFILE" ] || return 1
   local pid
-  pid="$(cat "$PIDFILE")"
-  [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+  pid="$(cat "$PIDFILE" 2>/dev/null)" || return 1
+  [ -n "$pid" ] && is_runner "$pid"
 }
 
 start() {
@@ -26,18 +36,27 @@ start() {
     echo "already running as $(cat "$PIDFILE")"
     return 0
   fi
-  if [ ! -x "$SUPERCRONIC" ]; then
-    mkdir -p "$(dirname "$SUPERCRONIC")"
-    echo "fetching supercronic to $SUPERCRONIC"
-    curl -fsSL -o "$SUPERCRONIC" "$URL"
-    chmod +x "$SUPERCRONIC"
+  rm -f "$PIDFILE"
+
+  if [ ! -x "$BIN" ]; then
+    mkdir -p "${BIN%/*}"
+    echo "fetching supercronic to $BIN"
+    curl -fsSL -o "$BIN" "$URL"
+    chmod +x "$BIN"
   fi
-  "$SUPERCRONIC" -test "$CRONTAB" >/dev/null
-  mkdir -p "$DIR/logs" "$STATE"
-  MONITOR_DIR="$DIR" setsid nohup "$SUPERCRONIC" -passthrough-logs "$CRONTAB" \
-    >> "$LOG" 2>&1 < /dev/null &
-  echo $! > "$PIDFILE"
-  sleep 1
+  # A broken schedule must fail here, loudly, not start and never fire.
+  "$BIN" -test "$CRONTAB" >/dev/null
+  mkdir -p "$DIR/logs" "${PIDFILE%/*}"
+
+  # The pid file is written by the process that then execs supercronic, so it
+  # records the runner even if setsid forks on the way.
+  MONITOR_DIR="$DIR" setsid nohup sh -c 'echo $$ > "$1"; shift; exec "$@"' \
+    sh "$PIDFILE" "$BIN" -passthrough-logs "$CRONTAB" >> "$LOG" 2>&1 < /dev/null &
+
+  for _ in $(seq 1 10); do
+    running && break
+    sleep 0.5
+  done
   if running; then
     echo "started $(cat "$PIDFILE") on $CRONTAB"
   else
@@ -47,19 +66,34 @@ start() {
 }
 
 stop() {
-  if running; then
-    kill "$(cat "$PIDFILE")"
-    echo "stopped $(cat "$PIDFILE")"
-  else
+  if ! running; then
+    rm -f "$PIDFILE"
     echo "not running"
+    return 0
   fi
+  local pid
+  pid="$(cat "$PIDFILE")"
+  kill "$pid"
+  # supercronic finishes the job in flight before exiting and a poll can take
+  # ~20s, so returning early would let a restart run two monitors at once.
+  # is_runner, not kill -0: a dead runner lingers as a zombie in this container.
+  for _ in $(seq 1 60); do
+    if ! is_runner "$pid"; then
+      rm -f "$PIDFILE"
+      echo "stopped $pid"
+      return 0
+    fi
+    sleep 1
+  done
+  kill -9 "$pid" 2>/dev/null || true
   rm -f "$PIDFILE"
+  echo "killed $pid after waiting 60s for it to finish" >&2
 }
 
 case "${1:-start}" in
   start) start ;;
   stop) stop ;;
   restart) stop; start ;;
-  status) if running; then echo "running $(cat "$PIDFILE")"; else echo "not running"; fi ;;
+  status) if running; then echo "running $(cat "$PIDFILE")"; else echo "not running"; exit 1; fi ;;
   *) echo "usage: $0 [start|stop|restart|status]" >&2; exit 2 ;;
 esac
