@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# Usage: monitor/bin/monitor <command>   (from the repo root)
+set -euo pipefail
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+PY="$DIR/.venv/bin/python"
+[ -x "$PY" ] || PY="python3"
+export PYTHONPATH="$DIR/src${PYTHONPATH:+:$PYTHONPATH}"
+exec "$PY" -m monitor "$@"

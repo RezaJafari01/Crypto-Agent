@@ -1,0 +1,262 @@
+"""SQLite storage: snapshots, fetch_status, alerts, rule_state.
+
+Only these four tables exist. Values are written with the source they came from
+and the provider's timestamp, so nothing downstream has to guess.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterable
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS snapshots (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    time         TEXT NOT NULL,          -- provider timestamp (UTC ISO8601)
+    source       TEXT NOT NULL,          -- e.g. defillama, wallet:trust_wallet
+    key          TEXT NOT NULL,          -- e.g. USDT, BNB, total_value_usd
+    value        REAL NOT NULL,
+    unit         TEXT NOT NULL,          -- USD, TOKEN, RATIO
+    recorded_at  TEXT NOT NULL,          -- when this run wrote the row
+    UNIQUE (source, key, time)
+);
+
+CREATE TABLE IF NOT EXISTS fetch_status (
+    source               TEXT PRIMARY KEY,
+    last_success         TEXT,
+    last_error           TEXT,
+    consecutive_failures INTEGER NOT NULL DEFAULT 0,
+    updated_at           TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS alerts (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    time        TEXT NOT NULL,
+    rule        TEXT NOT NULL,
+    severity    TEXT NOT NULL,           -- critical | digest
+    message     TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    delivered   INTEGER NOT NULL DEFAULT 0,
+    delivery    TEXT                     -- ok | failed | capped | quiet | unsent
+);
+
+CREATE TABLE IF NOT EXISTS rule_state (
+    rule       TEXT PRIMARY KEY,
+    last_fired TEXT,
+    counter    INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_snapshots_key_time ON snapshots (key, time);
+CREATE INDEX IF NOT EXISTS idx_alerts_time ON alerts (time);
+CREATE INDEX IF NOT EXISTS idx_alerts_fingerprint ON alerts (fingerprint);
+"""
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def iso(ts: float | int | datetime) -> str:
+    if isinstance(ts, datetime):
+        dt = ts.astimezone(timezone.utc)
+    else:
+        dt = datetime.fromtimestamp(float(ts), tz=timezone.utc)
+    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_iso(value: str) -> datetime:
+    return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+
+
+class Store:
+    def __init__(self, path: Path):
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.conn = sqlite3.connect(self.path)
+        self.conn.row_factory = sqlite3.Row
+        self.conn.execute("PRAGMA journal_mode=WAL")
+        self.conn.execute("PRAGMA foreign_keys=ON")
+        self.conn.executescript(SCHEMA)
+        self._migrate()
+        self.conn.commit()
+
+    def _migrate(self) -> None:
+        """One-shot fixes for databases an older version left behind.
+
+        Kept out of every open: `PRAGMA user_version` records what has run, so a
+        fresh or already-migrated database writes nothing here.
+        """
+        if self.conn.execute("PRAGMA user_version").fetchone()[0] >= 1:
+            return
+        # Position sources now name their pool (`lp:<pool>:<token_id>`). Rows from
+        # the older `lp:<token_id>` naming are unreachable and only inflate the
+        # count; the pattern spares every row this version writes.
+        self.conn.execute(
+            "DELETE FROM snapshots WHERE source LIKE 'lp:%' AND source NOT LIKE 'lp:0x%:%'"
+        )
+        self.conn.execute("PRAGMA user_version=1")
+
+    # -- snapshots -------------------------------------------------------
+    def record_snapshot(
+        self, source: str, key: str, value: float, unit: str, observed_at: str
+    ) -> None:
+        self.conn.execute(
+            "INSERT OR IGNORE INTO snapshots (time, source, key, value, unit, recorded_at)"
+            " VALUES (?, ?, ?, ?, ?, ?)",
+            (observed_at, source, key, float(value), unit, utc_now()),
+        )
+        self.conn.commit()
+
+    def latest_snapshot(self, key: str, source: str | None = None) -> sqlite3.Row | None:
+        if source:
+            cur = self.conn.execute(
+                "SELECT * FROM snapshots WHERE key=? AND source=? ORDER BY time DESC LIMIT 1",
+                (key, source),
+            )
+        else:
+            cur = self.conn.execute(
+                "SELECT * FROM snapshots WHERE key=? ORDER BY time DESC LIMIT 1", (key,)
+            )
+        return cur.fetchone()
+
+    def has_snapshot(self, key: str, source_like: str) -> bool:
+        """Whether any row matches, for sources whose name carries an address."""
+        row = self.conn.execute(
+            "SELECT 1 FROM snapshots WHERE key=? AND source LIKE ? LIMIT 1",
+            (key, source_like),
+        ).fetchone()
+        return row is not None
+
+    def snapshot_at_or_before(self, key: str, when: str, source: str | None = None):
+        if source:
+            cur = self.conn.execute(
+                "SELECT * FROM snapshots WHERE key=? AND source=? AND time<=?"
+                " ORDER BY time DESC LIMIT 1",
+                (key, source, when),
+            )
+        else:
+            cur = self.conn.execute(
+                "SELECT * FROM snapshots WHERE key=? AND time<=? ORDER BY time DESC LIMIT 1",
+                (key, when),
+            )
+        return cur.fetchone()
+
+    def snapshot_count(self, source: str | None = None) -> int:
+        if source:
+            row = self.conn.execute(
+                "SELECT COUNT(*) AS n FROM snapshots WHERE source=?", (source,)
+            ).fetchone()
+        else:
+            row = self.conn.execute("SELECT COUNT(*) AS n FROM snapshots").fetchone()
+        return int(row["n"])
+
+    # -- fetch_status ----------------------------------------------------
+    def mark_success(self, source: str) -> None:
+        self.conn.execute(
+            "INSERT INTO fetch_status (source, last_success, last_error, consecutive_failures, updated_at)"
+            " VALUES (?, ?, NULL, 0, ?)"
+            " ON CONFLICT(source) DO UPDATE SET last_success=excluded.last_success,"
+            " last_error=NULL, consecutive_failures=0, updated_at=excluded.updated_at",
+            (source, utc_now(), utc_now()),
+        )
+        self.conn.commit()
+
+    def mark_failure(self, source: str, error: str) -> int:
+        self.conn.execute(
+            "INSERT INTO fetch_status (source, last_success, last_error, consecutive_failures, updated_at)"
+            " VALUES (?, NULL, ?, 1, ?)"
+            " ON CONFLICT(source) DO UPDATE SET last_error=excluded.last_error,"
+            " consecutive_failures=fetch_status.consecutive_failures+1,"
+            " updated_at=excluded.updated_at",
+            (source, error[:500], utc_now()),
+        )
+        self.conn.commit()
+        return self.failures(source)
+
+    def failures(self, source: str) -> int:
+        row = self.conn.execute(
+            "SELECT consecutive_failures FROM fetch_status WHERE source=?", (source,)
+        ).fetchone()
+        return int(row["consecutive_failures"]) if row else 0
+
+    def fetch_status(self) -> list[sqlite3.Row]:
+        return list(self.conn.execute("SELECT * FROM fetch_status ORDER BY source"))
+
+    # -- alerts ----------------------------------------------------------
+    def record_alert(
+        self, rule: str, severity: str, message: str, fingerprint: str
+    ) -> int:
+        cur = self.conn.execute(
+            "INSERT INTO alerts (time, rule, severity, message, fingerprint)"
+            " VALUES (?, ?, ?, ?, ?)",
+            (utc_now(), rule, severity, message, fingerprint),
+        )
+        self.conn.commit()
+        return int(cur.lastrowid)
+
+    def set_delivery(self, alert_id: int, delivered: bool, delivery: str) -> None:
+        self.conn.execute(
+            "UPDATE alerts SET delivered=?, delivery=? WHERE id=?",
+            (1 if delivered else 0, delivery, alert_id),
+        )
+        self.conn.commit()
+
+    def alerts_since(self, when: str) -> list[sqlite3.Row]:
+        return list(
+            self.conn.execute(
+                "SELECT * FROM alerts WHERE time>=? ORDER BY time DESC", (when,)
+            )
+        )
+
+    def delivered_since(self, when: str) -> int:
+        row = self.conn.execute(
+            "SELECT COUNT(*) AS n FROM alerts WHERE time>=? AND delivered=1", (when,)
+        ).fetchone()
+        return int(row["n"])
+
+    def pending_alerts(self) -> list[sqlite3.Row]:
+        """Held for the digest: quiet-hours and over-cap alerts that were never sent."""
+        return list(
+            self.conn.execute(
+                "SELECT * FROM alerts WHERE delivered=0 AND delivery IN ('quiet','capped')"
+                " ORDER BY id DESC"
+            )
+        )
+
+    def recent_alerts(self, limit: int = 5) -> list[sqlite3.Row]:
+        return list(
+            self.conn.execute("SELECT * FROM alerts ORDER BY id DESC LIMIT ?", (limit,))
+        )
+
+    # -- rule_state ------------------------------------------------------
+    def rule_state(self, rule: str) -> sqlite3.Row | None:
+        return self.conn.execute(
+            "SELECT * FROM rule_state WHERE rule=?", (rule,)
+        ).fetchone()
+
+    def mark_rule_fired(self, rule: str) -> None:
+        self.conn.execute(
+            "INSERT INTO rule_state (rule, last_fired, counter) VALUES (?, ?, 1)"
+            " ON CONFLICT(rule) DO UPDATE SET last_fired=excluded.last_fired,"
+            " counter=rule_state.counter+1",
+            (rule, utc_now()),
+        )
+        self.conn.commit()
+
+    def last_fired(self, rule: str) -> str | None:
+        row = self.rule_state(rule)
+        return row["last_fired"] if row else None
+
+    def rule_states(self) -> list[sqlite3.Row]:
+        return list(self.conn.execute("SELECT * FROM rule_state ORDER BY rule"))
+
+    def close(self) -> None:
+        self.conn.close()
+
+    def __enter__(self) -> "Store":
+        return self
+
+    def __exit__(self, *exc: Iterable[Any]) -> None:
+        self.close()

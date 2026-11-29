@@ -1,0 +1,63 @@
+# Crypto monitor — phase 1 config.
+# Nothing here is a secret. Keys live in monitor/.env only.
+# Every value the program prints must come from a fetch with a timestamp;
+# this file only sets what to watch and when to speak.
+
+base_currency: USD
+
+schedule:
+  poll_minutes: 15
+  digest_at: "08:00"
+  digest_timezone: Europe/London
+  quiet_hours: "23:00-07:00"      # only digest-tier alerts wait; `monitor digest` sends them
+
+wallets:
+  # Public address only. The program never asks for a seed phrase or private key.
+  - chain: bsc
+    address: "0x1111111111111111111111111111111111111111"   # public address only
+    label: trust_wallet
+
+venues:
+  # Your PancakeSwap v3 positions on BNB Chain, by position token id.
+  # Each is read read-only: pool price, liquidity amounts, uncollected fees, range.
+  - {name: pancake_v3, chain: bsc, kind: lp, pair: "CAKE/USDT",  fee_tier: "0.25%", token_id: 4392016}
+  - {name: pancake_v3, chain: bsc, kind: lp, pair: "CAKE/USDT",  fee_tier: "0.25%", token_id: 4391533}
+  - {name: pancake_v3, chain: bsc, kind: lp, pair: "ASTER/USDT", fee_tier: "0.25%", token_id: 4511486}
+  - {name: pancake_v3, chain: bsc, kind: lp, pair: "ETH/USDT",   fee_tier: "0.05%", token_id: 4607449}
+
+# Tokens priced from the free public source, and read from the wallet above.
+# price_id is a DefiLlama id; contract+decimals are used to read BEP-20 balances.
+tokens:
+  - {symbol: BNB,    price_id: "coingecko:binancecoin", decimals: 18}
+  - {symbol: WBNB,   price_id: "bsc:0xbb4CdB9CBd36B01bD1cBaEBF2De08d9173bc095c", contract: "0xbb4CdB9CBd36B01bD1cBaEBF2De08d9173bc095c", decimals: 18}
+  - {symbol: BTC,    price_id: "coingecko:bitcoin", decimals: 8}
+  - {symbol: USDT,   price_id: "bsc:0x55d398326f99059fF775485246999027B3197955", contract: "0x55d398326f99059fF775485246999027B3197955", decimals: 18, stable: true}
+  - {symbol: USDC,   price_id: "bsc:0x8AC76a51cc950d9822D68b83fE1Ad97B32Cd580d", contract: "0x8AC76a51cc950d9822D68b83fE1Ad97B32Cd580d", decimals: 18, stable: true}
+  - {symbol: BUSD,   price_id: "bsc:0xe9e7CEA3DedcA5984780Bafc599bD69ADd087D56", contract: "0xe9e7CEA3DedcA5984780Bafc599bD69ADd087D56", decimals: 18, stable: true}
+  - {symbol: CAKE,   price_id: "bsc:0x0E09FaBB73Bd3Ade0a17ECC321fD13a19e81cE82", contract: "0x0E09FaBB73Bd3Ade0a17ECC321fD13a19e81cE82", decimals: 18}
+  - {symbol: ETH,    price_id: "bsc:0x2170Ed0880ac9A755fd29B2688956BD959F933F8", contract: "0x2170Ed0880ac9A755fd29B2688956BD959F933F8", decimals: 18}
+  - {symbol: ASTER,  price_id: "bsc:0x000Ae314E2A2172a039B26378814C252734f556A", contract: "0x000Ae314E2A2172a039B26378814C252734f556A", decimals: 18}
+
+price_source:
+  name: defillama
+  url: https://coins.llama.fi/prices/current
+  timeout_seconds: 10
+  retries: 2
+
+thresholds:
+  peg_warn: 0.005                 # 0.5% off $1.00
+  peg_critical: 0.02              # 2% off $1.00, sent any hour
+  portfolio_move_24h: 0.10        # 10% in 24h
+  balance_failures_to_alert: 2    # consecutive failures
+  lp_range_margin_ticks: 100      # re-entry must clear the band edge by this many ticks
+  # Pool fee apr collapse (digest tier). Fires when a pool one of your positions
+  # sits in falls to half its own 7-day median apr, by at least 0.5 points, and
+  # stays there for 4 consecutive reads (~1h at 15-min polling).
+  lp_apr_drop_fraction: 0.5       # at most half of the 7-day median fee apr
+  lp_apr_drop_points: 0.005       # and at least 0.5 percentage points below it
+  lp_apr_hold_reads: 4            # consecutive poll reads before it speaks
+  max_alerts_per_hour: 10
+  cooldown_minutes: 60
+
+watchlist:
+  - {symbol: BTC, above: 120000, below: 85000}

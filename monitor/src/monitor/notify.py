@@ -1,0 +1,143 @@
+"""Telegram delivery for a private chat only.
+
+Two limits, both enforced here: at most 10 delivered alerts per hour, and no
+digest-tier alert during quiet hours. Phase 1 sends no digest-tier events and
+has no digest to hold one for, so nothing here waits for morning.
+Alerts that do not go out are stored with the reason instead of vanishing.
+"""
+
+from __future__ import annotations
+
+import html
+import os
+from datetime import datetime, time, timedelta
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+import requests
+
+from .config import Config
+from .rules import Event
+from .store import Store, iso, parse_iso, utc_now
+
+TELEGRAM_API = "https://api.telegram.org"
+
+
+class NotifyError(Exception):
+    pass
+
+
+class Notifier:
+    def __init__(self, cfg: Config, store: Store):
+        self.cfg = cfg
+        self.store = store
+        self.token = (os.environ.get("TELEGRAM_BOT_TOKEN") or "").strip()
+        self.chat_id = (os.environ.get("TELEGRAM_CHAT_ID") or "").strip()
+
+    @property
+    def configured(self) -> bool:
+        return bool(self.token and self.chat_id)
+
+    def redact(self, text: str) -> str:
+        if self.token:
+            text = text.replace(self.token, "<redacted>")
+        return text
+
+    # -- transport -------------------------------------------------------
+    def _call(self, method: str, payload: dict) -> dict:
+        if not self.token:
+            raise NotifyError("TELEGRAM_BOT_TOKEN is not set in monitor/.env")
+        try:
+            resp = requests.post(
+                f"{TELEGRAM_API}/bot{self.token}/{method}",
+                json=payload,
+                timeout=15,
+                headers={"User-Agent": "crypto-monitor/0.1 (read-only; phase 1)"},
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise NotifyError(self.redact(f"telegram {method} failed: {type(exc).__name__}: {exc}")) from exc
+
+        try:
+            body = resp.json()
+        except ValueError:
+            raise NotifyError(self.redact(f"telegram {method} returned non-JSON (HTTP {resp.status_code})"))
+
+        if not body.get("ok"):
+            detail = body.get("description") or f"HTTP {resp.status_code}"
+            raise NotifyError(self.redact(f"telegram {method} refused: {detail}"))
+        return body
+
+    def send_text(self, text: str) -> None:
+        self._call(
+            "sendMessage",
+            {
+                "chat_id": self.chat_id,
+                "text": html.escape(text),
+                "parse_mode": "HTML",
+                "disable_web_page_preview": True,
+            },
+        )
+
+    def get_me(self) -> dict:
+        return self._call("getMe", {})
+
+    # -- policy ----------------------------------------------------------
+    def in_quiet_hours(self) -> bool:
+        window = (self.cfg.schedule.quiet_hours or "").strip()
+        if not window or "-" not in window:
+            return False
+        try:
+            tz = ZoneInfo(self.cfg.schedule.digest_timezone)
+        except (ZoneInfoNotFoundError, ValueError):
+            return False
+        start_s, end_s = window.split("-", 1)
+        try:
+            start = time.fromisoformat(start_s.strip())
+            end = time.fromisoformat(end_s.strip())
+        except ValueError:
+            return False
+        now = datetime.now(tz).time()
+        if start <= end:
+            return start <= now < end
+        return now >= start or now < end
+
+    def _hour_count(self) -> int:
+        return self.store.delivered_since(iso(parse_iso(utc_now()) - timedelta(hours=1)))
+
+    def deliver(self, events: list[Event]) -> list[tuple[Event, str, str]]:
+        """Send events. Returns (event, delivery, note) per event."""
+        results: list[tuple[Event, str, str]] = []
+        cap = self.cfg.thresholds.max_alerts_per_hour
+        quiet = self.in_quiet_hours()
+
+        for event in events:
+            alert_id = self.store.record_alert(
+                event.rule, event.severity, event.message, event.fingerprint
+            )
+
+            if not self.configured:
+                self.store.set_delivery(alert_id, False, "unsent")
+                results.append((event, "unsent", "TELEGRAM_BOT_TOKEN/TELEGRAM_CHAT_ID not set"))
+                continue
+
+            if quiet and event.severity == "digest":
+                self.store.set_delivery(alert_id, False, "quiet")
+                results.append((event, "quiet", "held for the next digest"))
+                continue
+
+            if self._hour_count() >= cap:
+                self.store.set_delivery(alert_id, False, "capped")
+                results.append((event, "capped", f"{cap}/hour reached; rolled into the digest"))
+                continue
+
+            try:
+                self.send_text(event.message)
+            except NotifyError as exc:
+                self.store.set_delivery(alert_id, False, "failed")
+                results.append((event, "failed", str(exc)))
+                continue
+
+            self.store.set_delivery(alert_id, True, "ok")
+            self.store.mark_rule_fired(event.rule)
+            results.append((event, "ok", ""))
+
+        return results
