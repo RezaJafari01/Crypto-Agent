@@ -47,6 +47,8 @@ start() {
   fi
   # A broken schedule must fail here, loudly, not start and never fire.
   "$BIN" -test "$CRONTAB" >/dev/null
+  # Every job in the crontab takes the lock, so without flock nothing would run.
+  command -v flock >/dev/null || { echo "flock is required by deploy/crontab" >&2; return 1; }
   mkdir -p "$DIR/logs" "${PIDFILE%/*}"
 
   # The pid file is written by the process that then execs supercronic, so it
@@ -103,7 +105,7 @@ rotate() {
   mkdir -p "$DIR/logs"
   # The jobs hold logs/poll.lock for a whole run and open poll.log inside it,
   # so taking the same lock is the only safe way to move the log.
-  exec 9>"$DIR/logs/poll.lock"
+  exec 9>>"$DIR/logs/poll.lock"   # append: never truncate the file others lock
   size="$(log_size "$DIR/logs/poll.log")"
   if [ "$size" -ge "$MAX_LOG_BYTES" ]; then
     if flock -n 9; then
