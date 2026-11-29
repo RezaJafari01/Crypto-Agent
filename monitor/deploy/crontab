@@ -1,0 +1,15 @@
+# crypto monitor schedules — run by supercronic (see monitor/bin/schedule)
+#
+#   monitor/bin/schedule start     # install the runner if needed and start it
+#   monitor/bin/schedule stop
+#   monitor/bin/schedule status
+#
+# $MONITOR_DIR is exported by bin/schedule and is this monitor/ directory, so
+# the file works from any checkout without editing paths into it.
+# Output goes to monitor/logs/poll.log, which is gitignored along with data/.
+
+*/15 * * * * cd "$MONITOR_DIR" && bin/monitor once >> logs/poll.log 2>&1
+
+# 08:00 in London all year, including BST.
+CRON_TZ=Europe/London
+0 8 * * * cd "$MONITOR_DIR" && bin/monitor digest >> logs/poll.log 2>&1
