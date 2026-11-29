@@ -7,8 +7,14 @@
 # the file works from any checkout without editing paths into it.
 # Output goes to monitor/logs/poll.log, which is gitignored along with data/.
 
-*/15 * * * * cd "$MONITOR_DIR" && bin/monitor once >> logs/poll.log 2>&1
+# flock makes the run hold logs/poll.lock and open poll.log inside it, so
+# rotation can never move the log out from under a run in progress.
+*/15 * * * * cd "$MONITOR_DIR" && flock logs/poll.lock sh -c 'bin/monitor once >> logs/poll.log 2>&1'
 
 # 08:00 in London all year, including BST.
 CRON_TZ=Europe/London
-0 8 * * * cd "$MONITOR_DIR" && bin/monitor digest >> logs/poll.log 2>&1
+0 8 * * * cd "$MONITOR_DIR" && flock logs/poll.lock sh -c 'bin/monitor digest >> logs/poll.log 2>&1'
+
+# Keep the logs bounded (4 MiB each, one .1 kept). Minutes 5/20/35/50 sit after
+# each poll has finished, and rotate skips if the lock says otherwise.
+5,20,35,50 * * * * cd "$MONITOR_DIR" && bin/schedule rotate >> logs/supercronic.log 2>&1
