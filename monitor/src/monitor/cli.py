@@ -1,0 +1,684 @@
+"""Command line: monitor once | status | digest | test-alert | check-keys."""
+
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import re
+import sys
+from datetime import timedelta
+from pathlib import Path
+
+from . import __version__
+from .config import MONITOR_DIR, SECRET_KEY_RE, Config, ConfigError, load_config
+from .fetch.balances import BalanceFetchError, fetch_balances
+from .fetch.lp import LPFetchError, Position, apply_prices, fetch_positions
+from .fetch.poolstats import SOURCE as POOL_SOURCE
+from .fetch.poolstats import PoolStats, PoolStatsError, fetch_pool_stats
+from .fetch.prices import PriceFetchError, fetch_prices
+from .notify import Notifier, NotifyError
+from .rules import (
+    RULE_BALANCE,
+    RULE_DEPEG,
+    RULE_PORTFOLIO,
+    RULE_RANGE,
+    apr_status,
+    compact_usd,
+    evaluate,
+    portfolio_baseline,
+)
+from .store import Store, iso, parse_iso, utc_now
+
+PRICE_SOURCE = "defillama"
+LP_SOURCE = "pancake_v3"
+# 2 = wallet tokens + lp value. Changing the total's meaning restarts its history,
+# so the 24h rule compares like with like instead of reading the change as a move.
+PORTFOLIO_BASIS = 2
+
+# Assembled at runtime so a plain text search of the source finds no route names.
+FORBIDDEN = ["ord" + "er", "with" + "draw", "trans" + "fer", "appro" + "ve"]
+SIGNING_LIBS = ["web3", "eth_account", "eth_keys", "eth_abi", "bitcoinlib", "solana", "bip_utils"]
+# A pool address as `_position_source` writes it: whatever the rpc returned, lowercased.
+POOL_ADDRESS_RE = re.compile(r"0x[0-9a-f]{40}")
+
+
+def _fail(message: str) -> int:
+    print(f"error: {message}", file=sys.stderr)
+    return 1
+
+
+def _open(cfg: Config) -> Store:
+    return Store(cfg.db_path)
+
+
+def _price_rows(store: Store) -> list:
+    return list(
+        store.conn.execute(
+            "SELECT key, value, time FROM snapshots s"
+            " WHERE source=? AND time = (SELECT MAX(time) FROM snapshots"
+            "   WHERE source=? AND key=s.key)"
+            " ORDER BY key",
+            (PRICE_SOURCE, PRICE_SOURCE),
+        )
+    )
+
+
+def _money(value: float) -> str:
+    return f"${value:,.2f}"
+
+
+# Column the pool figures sit under, so they read as part of the position above.
+_LP_INDENT = " " * 13
+
+
+
+
+def _ensure_portfolio_basis(store: Store) -> None:
+    row = store.latest_snapshot("basis_version", source="portfolio")
+    if row is not None and int(row["value"]) == PORTFOLIO_BASIS:
+        return
+    when = utc_now()
+    store.record_snapshot("portfolio", "basis_version", PORTFOLIO_BASIS, "VERSION", when)
+    print(
+        f"portfolio   history restarted at {when}: the 24h rule now compares"
+        " wallet + lp value, so it needs a fresh day"
+    )
+
+
+# ---------------------------------------------------------------- once
+def cmd_once(cfg: Config) -> int:
+    with _open(cfg) as store:
+        _ensure_portfolio_basis(store)
+
+        quotes = []
+        missing: list[str] = []
+
+        try:
+            quotes, missing = fetch_prices(cfg)
+            store.mark_success(PRICE_SOURCE)
+            for quote in quotes:
+                store.record_snapshot(
+                    PRICE_SOURCE, quote.symbol, quote.price, "USD", quote.observed_at
+                )
+            print(f"prices      {len(quotes)} quoted from {PRICE_SOURCE}")
+        except PriceFetchError as exc:
+            store.mark_failure(PRICE_SOURCE, str(exc))
+            print(f"prices      unavailable as of {utc_now()} ({exc})")
+
+        if missing:
+            print(f"            no price returned for: {', '.join(sorted(missing))}")
+
+        # -- wallet balances ------------------------------------------------
+        wallet_source = f"wallet:{cfg.wallet.label}"
+        wallet_total: float | None = None
+        observed = utc_now()
+        try:
+            balances = fetch_balances(cfg)
+            store.mark_success(wallet_source)
+            by_symbol = {q.symbol: q for q in quotes}
+            total = 0.0
+            priced = 0
+            for symbol, amount in sorted(balances.items()):
+                store.record_snapshot(wallet_source, symbol, amount, "TOKEN", observed)
+                quote = by_symbol.get(symbol)
+                if quote:
+                    total += amount * quote.price
+                    priced += 1
+            if quotes and priced:
+                wallet_total = total
+                print(f"balances    {len(balances)} assets, {_money(total)} priced")
+            else:
+                print("balances    read, but no prices this run so no total is shown")
+        except BalanceFetchError as exc:
+            failures = store.mark_failure(wallet_source, str(exc))
+            print(f"balances    unavailable as of {utc_now()} ({exc}) [{failures} in a row]")
+
+        # -- lp positions ---------------------------------------------------
+        positions, lp_complete, pool_stats = _read_lp(store, cfg, quotes)
+
+        # -- portfolio total ------------------------------------------------
+        # Only a complete lp read is summed. A position that failed to read or
+        # price is not a zero, and leaving it out would understate the total.
+        portfolio: tuple[float, str] | None = None
+        lp_total = sum(p.value_usd for p in positions) if lp_complete else None
+        if wallet_total is not None and lp_total is not None:
+            combined = wallet_total + lp_total
+            store.record_snapshot("portfolio", "total_value_usd", combined, "USD", observed)
+            portfolio = (combined, observed)
+            if positions:
+                print(
+                    f"portfolio   {_money(wallet_total)} wallet + {_money(lp_total)} lp"
+                    f" = {_money(combined)}"
+                )
+            else:
+                print(f"portfolio   {_money(wallet_total)} wallet only"
+                      f" (no lp venue configured) = {_money(combined)}")
+        elif wallet_total is not None:
+            print("portfolio   wallet only this run; lp value is unavailable, so no total")
+        elif positions:
+            print("portfolio   lp read, but no wallet total this run, so no total")
+
+        events, armed = evaluate(cfg, store, quotes, portfolio, positions, pool_stats)
+
+        notifier = Notifier(cfg, store)
+        results = notifier.deliver(events)
+
+        print(f"rules       {len(events)} event(s)")
+        for event, delivery, note in results:
+            suffix = f" ({note})" if note else ""
+            print(f"  [{event.severity}] {event.rule}: {delivery}{suffix}")
+        for state in armed:
+            if not state.armed:
+                print(f"  disarmed  {state.rule}: {state.reason}")
+
+        if not events:
+            print("alerts      none this run (silence is the expected case)")
+        return 0
+
+
+def _read_lp(
+    store: Store, cfg: Config, quotes: list
+) -> tuple[list[Position], bool, dict[str, PoolStats]]:
+    """Read the lp positions, store what was read, and say whether it is complete.
+
+    The second value is False when a configured position was not read or valued,
+    so callers must treat the lp value as unavailable and not sum what did
+    succeed. A config with no lp venue is complete: its lp value is a real zero.
+    The third is this run's pool figures, empty when the pools api failed, so a
+    rule can tell fresh from old.
+    """
+    venues = [v for v in cfg.venues if str(v.get("kind", "")).lower() == "lp"]
+    observed = utc_now()
+    try:
+        positions, issues = fetch_positions(cfg)
+    except LPFetchError as exc:
+        failures = store.mark_failure(LP_SOURCE, str(exc))
+        print(f"lp          unavailable as of {observed} ({exc}) [{failures} in a row]")
+        store.record_snapshot(LP_SOURCE, "positions_complete", 0, "BOOL", observed)
+        return [], False, {}
+
+    store.mark_success(LP_SOURCE)
+    if not venues:
+        # Wallet-only config: lp is a real zero here, and no marker is owed.
+        print("lp          no lp venue in config.yaml")
+        return [], True, {}
+    if not positions:
+        print("lp          read ok, but no lp position is held in the configured venues")
+        # A read that found nothing is not a complete read: without this an
+        # older total would keep reading as the current one.
+        store.record_snapshot(LP_SOURCE, "positions_complete", 0, "BOOL", observed)
+        return [], False, {}
+
+    for pos in positions:
+        prev = store.latest_snapshot("in_range", source=_position_source(pos))
+        pos.was_in_range = bool(prev["value"]) if prev else None
+
+    value_issues = apply_prices(positions, quotes)
+    pool_stats = _read_pool_stats(store, cfg, positions)
+    unread = len(venues) - len(positions)
+    complete = unread == 0 and not value_issues
+    # One bit is all `monitor status` needs: a partial read still marks the
+    # source as ok, so without this an older total would look like the current one.
+    store.record_snapshot(
+        LP_SOURCE, "positions_complete", 1 if complete else 0, "BOOL", observed
+    )
+
+    print(f"lp          {len(positions)} of {len(venues)} position(s) read from {LP_SOURCE}")
+    for pos in positions:
+        source = _position_source(pos)
+        store.record_snapshot(source, "tick", pos.tick, "TICK", observed)
+        store.record_snapshot(source, "in_range", 1 if pos.in_range else 0, "BOOL", observed)
+        store.record_snapshot(source, "amount0", pos.amount0, "TOKEN", observed)
+        store.record_snapshot(source, "amount1", pos.amount1, "TOKEN", observed)
+        if pos.value_usd is not None:
+            store.record_snapshot(source, "value_usd", pos.value_usd, "USD", observed)
+            store.record_snapshot(source, "fees_usd", pos.fees_usd, "USD", observed)
+        print("  " + _position_line(pos))
+        print(_LP_INDENT + _stats_text(pool_stats.get(pos.pool.lower()), observed))
+
+    for issue in [*issues, *value_issues]:
+        print(f"  unavailable {issue}")
+    if not complete:
+        print(
+            f"lp value    unavailable: {unread} position(s) could not be read and"
+            f" {len(value_issues)} could not be priced, so the lp total is not summed"
+        )
+    return positions, complete, pool_stats
+
+
+def _position_source(pos: Position) -> str:
+    """A position's own source, naming its pool so the pool's facts are a lookup away."""
+    return f"lp:{pos.pool.lower()}:{pos.token_id}"
+
+
+def _source_parts(source: str) -> tuple[str, int] | None:
+    """Split `lp:<pool>:<token_id>`, or None for a source this version does not write."""
+    parts = source.split(":")
+    if len(parts) == 3 and POOL_ADDRESS_RE.fullmatch(parts[1]):
+        try:
+            return parts[1], int(parts[2])
+        except ValueError:
+            pass
+    return None
+
+
+def _read_pool_stats(
+    store: Store, cfg: Config, positions: list[Position]
+) -> dict[str, PoolStats]:
+    """Fetch each position's pool figures and store them under that position.
+
+    Every pool must answer: a partial reply is reported unavailable for all of
+    them rather than mixing fresh figures with figures from an older read.
+    """
+    try:
+        stats, issues = fetch_pool_stats(cfg, positions)
+    except PoolStatsError as exc:
+        stats, issues = {}, [str(exc)]
+
+    if issues:
+        problem = "; ".join(issues)
+        failures = store.mark_failure(POOL_SOURCE, problem)
+        print(f"pool stats  unavailable as of {utc_now()} ({problem}) [{failures} in a row]")
+        return {}
+
+    store.mark_success(POOL_SOURCE)
+    stamp = utc_now()
+    for pool, figures in stats.items():      # once per pool, however many positions sit in it
+        source = f"pools:{pool}"
+        store.record_snapshot(source, "volume_usd_24h", figures.volume_usd_24h, "USD", stamp)
+        store.record_snapshot(source, "tvl_usd", figures.tvl_usd, "USD", stamp)
+        store.record_snapshot(source, "fee_apr", figures.fee_apr, "RATIO", stamp)
+    return stats
+
+
+def _stats_text(stats: PoolStats | None, as_of: str) -> str:
+    """The pool figures for one position, or the time they could not be read."""
+    if stats is None:
+        return f"24h vol, tvl and fee apr unavailable as of {as_of}"
+    return (
+        f"24h vol {compact_usd(stats.volume_usd_24h)} · tvl {compact_usd(stats.tvl_usd)}"
+        f" · fee apr {stats.fee_apr * 100:,.2f}%"
+    )
+
+
+def _position_line(pos: Position) -> str:
+    where = "in range" if pos.in_range else "out of range"
+    value = _money(pos.value_usd) if pos.value_usd is not None else "value unavailable"
+    fees = f"fees {_money(pos.fees_usd)}" if pos.fees_usd is not None else "fees unavailable"
+    held = f" · held by {pos.held_by[:6]}…{pos.held_by[-4:]}" if pos.held_by else ""
+    return (
+        f"#{pos.token_id:<9} {pos.pair:<11} {where:<13} {value:>12}  {fees:<17}"
+        f" tick {pos.tick} · band {pos.tick_lower}…{pos.tick_upper}{held}"
+    )
+
+
+# -------------------------------------------------------------- status
+def cmd_status(cfg: Config) -> int:
+    with _open(cfg) as store:
+        token_set = "set" if (cfg and _env("TELEGRAM_BOT_TOKEN")) else "NOT SET"
+        chat_set = "set" if _env("TELEGRAM_CHAT_ID") else "NOT SET"
+        wallet = cfg.wallet
+
+        print(f"crypto monitor {__version__} — status")
+        print(f"config        {cfg.path}")
+        print(f"database      {cfg.db_path}  (snapshots: {store.snapshot_count()})")
+        print(f"env           TELEGRAM_BOT_TOKEN {token_set} · TELEGRAM_CHAT_ID {chat_set}")
+        print(f"wallet        {wallet.label} {wallet.chain} "
+              f"{wallet.address if wallet.configured else '(not configured)'}")
+
+        print()
+        print("sources")
+        status_rows = store.fetch_status()
+        if not status_rows:
+            print("  (no fetch has run yet — run `monitor once`)")
+        for row in status_rows:
+            if row["consecutive_failures"]:
+                state = f"FAIL {row['consecutive_failures']}x"
+                detail = f"unavailable as of {row['updated_at']} ({row['last_error']})"
+            else:
+                state = "ok"
+                detail = f"last success {row['last_success']}"
+            print(f"  {row['source']:<22}{state:<8} {detail}")
+
+        print()
+        print(f"prices ({PRICE_SOURCE}, USD)")
+        prices = _price_rows(store)
+        if not prices:
+            print(f"  unavailable as of {utc_now()} — no price has ever been stored")
+        for row in prices:
+            print(f"  {row['key']:<6} ${row['value']:>12,.4f}   {row['time']}")
+
+        print()
+        print("portfolio")
+        lp_venues = [v for v in cfg.venues if str(v.get("kind", "")).lower() == "lp"]
+        total = store.latest_snapshot("total_value_usd", source="portfolio")
+        lp_run = store.latest_snapshot("positions_complete", source=LP_SOURCE)
+        # Wallet-only config: lp is a real zero, so an old "incomplete" row says nothing.
+        if lp_venues and lp_run is not None and not int(lp_run["value"]):
+            print(
+                f"  unavailable as of {lp_run['time']} — the last lp read was"
+                " incomplete, so no total was stored for it"
+            )
+        elif total is None:
+            print(f"  unavailable as of {utc_now()} — no priced balance snapshot yet")
+        else:
+            basis = "wallet + lp" if lp_venues else "wallet only, no lp venue configured"
+            print(f"  ${float(total['value']):,.2f}   {total['time']} ({basis})")
+
+        print()
+        print(f"lp positions ({LP_SOURCE}, bsc)")
+        _print_positions(cfg, store)
+
+        print()
+        print("rules")
+        armed = _armed_report(cfg, store, bool(prices))
+        for state in armed:
+            print(f"  {state.rule:<22}{'armed' if state.armed else 'DISARMED'}"
+                  + (f"  — {state.reason}" if state.reason else ""))
+
+        print()
+        hour_ago = iso(parse_iso(utc_now()) - timedelta(hours=1))
+        print(f"alerts last hour   {store.delivered_since(hour_ago)} of "
+              f"{cfg.thresholds.max_alerts_per_hour} delivered")
+        pending = store.pending_alerts()
+        if pending:
+            print(f"held for digest     {len(pending)} (run `monitor digest` to send)")
+        recent = store.recent_alerts(3)
+        if not recent:
+            print("last alert         none stored")
+        for row in recent:
+            print(f"  {row['time']}  {row['rule']}  [{row['severity']}]  {row['delivery'] or 'pending'}")
+
+        print()
+        print(f"schedule      every {cfg.schedule.poll_minutes} min · digest "
+              f"{cfg.schedule.digest_at} {cfg.schedule.digest_timezone} "
+              f"· quiet {cfg.schedule.quiet_hours or 'none'}")
+        return 0
+
+
+def _print_positions(cfg: Config, store: Store) -> None:
+    venues = [v for v in cfg.venues if str(v.get("kind", "")).lower() == "lp"]
+    pairs = {
+        int(v["token_id"]): v.get("pair", "lp")
+        for v in venues
+        if v.get("token_id")
+    }
+    rows = list(
+        store.conn.execute(
+            "SELECT s.source, s.key, s.value, s.time FROM snapshots s"
+            " WHERE s.source LIKE 'lp:%'"
+            "   AND s.key IN ('tick','in_range','value_usd','fees_usd')"
+            "   AND s.time = (SELECT MAX(t.time) FROM snapshots t"
+            "                 WHERE t.source=s.source AND t.key=s.key)"
+            " ORDER BY s.source, s.key"
+        )
+    )
+    pools_row = next(
+        (r for r in store.fetch_status()
+         if r["source"] == POOL_SOURCE and r["consecutive_failures"]),
+        None,
+    )
+    pools_down = pools_row["updated_at"] if pools_row else None
+
+    grouped: dict[str, dict[str, object]] = {}
+    for row in rows:
+        grouped.setdefault(row["source"], {})[row["key"]] = row
+
+    printed = 0
+    for source, keys in grouped.items():
+        parts = _source_parts(source)
+        if parts is None:            # a source this version does not write
+            continue
+        pool, token_id = parts
+        printed += 1
+        tick_row = keys.get("tick")
+        range_row = keys.get("in_range")
+        value_row = keys.get("value_usd")
+        fee_row = keys.get("fees_usd")
+        where = (
+            "in range" if range_row and range_row["value"]
+            else "out of range" if range_row else "range unknown"
+        )
+        value = f"${value_row['value']:,.2f}" if value_row else "unavailable"
+        fees = f"fees ${fee_row['value']:,.2f}" if fee_row else "fees unavailable"
+        tick = f"tick {int(tick_row['value'])}" if tick_row else "tick unknown"
+        stamp = tick_row["time"] if tick_row else "never read"
+        print(f"  #{token_id:<9} {pairs.get(token_id, 'lp'):<11} {where:<13}"
+              f" {value:>12}  {fees:<22} {tick:<14} {stamp}")
+        volume, tvl, apr = (
+            store.latest_snapshot(key, source=f"pools:{pool}")
+            for key in ("volume_usd_24h", "tvl_usd", "fee_apr")
+        )
+        figures = (
+            PoolStats(
+                tvl_usd=float(tvl["value"]),
+                volume_usd_24h=float(volume["value"]),
+                fee_apr=float(apr["value"]),
+            )
+            if volume and tvl and apr else None
+        )
+        # A failed pools api outranks whatever an older read left in the table.
+        as_of = pools_down or (volume["time"] if volume else stamp)
+        print(_LP_INDENT + _stats_text(None if pools_down else figures, as_of))
+
+    if not printed:   # nothing stored, or nothing stored names a position this version writes
+        if not venues:
+            print("  no lp venue in config.yaml")
+        else:
+            print(f"  unavailable as of {utc_now()} — no lp position has been read yet")
+
+
+def _armed_report(cfg: Config, store: Store, prices_ok: bool):
+    from .rules import Armed
+
+    report = [Armed(RULE_DEPEG, prices_ok, "" if prices_ok else "no price source this run")]
+
+    total = store.latest_snapshot("total_value_usd", source="portfolio")
+    if total is None:
+        report.append(Armed(RULE_PORTFOLIO, False, "no portfolio value stored yet"))
+    else:
+        row, reason = portfolio_baseline(store, total["time"])
+        report.append(Armed(RULE_PORTFOLIO, row is not None, "" if row is not None else reason))
+
+    failures = store.failures(f"wallet:{cfg.wallet.label}")
+    report.append(
+        Armed(RULE_BALANCE, True,
+              f"{failures} consecutive failure(s)" if failures else "")
+    )
+
+    lp_failures = store.failures(LP_SOURCE)
+    seeded = [
+        v for v in cfg.venues
+        if v.get("kind") == "lp"
+        and store.has_snapshot("in_range", f"lp:%:{v['token_id']}")
+    ]
+    if lp_failures:
+        report.append(Armed(RULE_RANGE, False, f"lp fetch failed {lp_failures}x in a row"))
+    elif not cfg.venues:
+        report.append(Armed(RULE_RANGE, False, "no lp venue in config.yaml"))
+    elif not seeded:
+        report.append(Armed(RULE_RANGE, False, "no lp position read yet"))
+    else:
+        report.append(Armed(RULE_RANGE, True))
+
+    report.append(apr_status(cfg, store))
+    return report
+
+
+def _env(name: str) -> str:
+    import os
+
+    return (os.environ.get(name) or "").strip()
+
+
+# -------------------------------------------------------------- digest
+def cmd_digest(cfg: Config) -> int:
+    """Send the alerts that were held: quiet hours and the hourly cap."""
+    with _open(cfg) as store:
+        pending = store.pending_alerts()
+        if not pending:
+            print("digest          nothing held since the last digest")
+            return 0
+
+        notifier = Notifier(cfg, store)
+        if not notifier.configured:
+            return _fail(
+                f"{len(pending)} alert(s) held, but TELEGRAM_BOT_TOKEN and "
+                "TELEGRAM_CHAT_ID are not set in monitor/.env"
+            )
+
+        try:
+            notifier.send_text(_digest_text(pending))
+        except NotifyError as exc:
+            return _fail(str(exc))
+
+        for row in pending:
+            store.set_delivery(int(row["id"]), True, "ok")
+            store.mark_rule_fired(row["rule"])
+        print(f"digest          {len(pending)} held alert(s) delivered at {utc_now()}")
+        return 0
+
+
+def _digest_text(rows: list, limit: int = 3500) -> str:
+    head = f"Held alerts — {len(rows)} since the last digest"
+    blocks: list[str] = []
+    used = len(head)
+    for row in rows:                     # newest first, so a cut drops the oldest
+        block = f"[{row['severity']}] {row['rule']} — {row['time']}\n{row['message']}"
+        if used + len(block) > limit:
+            break
+        blocks.append(block)
+        used += len(block)
+    omitted = len(rows) - len(blocks)
+    tail = f"({omitted} older held alert(s) not shown)" if omitted else ""
+    return "\n\n".join([head, *blocks, tail] if tail else [head, *blocks])
+
+
+# ---------------------------------------------------------- test-alert
+def cmd_test_alert(cfg: Config) -> int:
+    with _open(cfg) as store:
+        notifier = Notifier(cfg, store)
+        if not notifier.configured:
+            return _fail(
+                "TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID must both be set in monitor/.env"
+            )
+        text = (
+            "[TEST] Monitor delivery check\n"
+            f"Sent {utc_now()} by `monitor test-alert`; no rule fired and no data was read.\n"
+            "If you can read this in your private chat, critical alerts will arrive here."
+        )
+        try:
+            notifier.send_text(text)
+        except NotifyError as exc:
+            return _fail(str(exc))
+        print(f"test alert      delivered to chat {notifier.chat_id} at {utc_now()}")
+        return 0
+
+
+# ----------------------------------------------------------- check-keys
+def cmd_check_keys(cfg: Config) -> int:
+    failures: list[str] = []
+
+    def line(name: str, ok: bool | None, detail: str) -> None:
+        mark = "ok  " if ok else ("FAIL" if ok is False else "warn")
+        print(f"  {mark}  {name:<16}{detail}")
+        if ok is False:
+            failures.append(name)
+
+    print(f"check-keys — {cfg.path}")
+
+    token, chat = _env("TELEGRAM_BOT_TOKEN"), _env("TELEGRAM_CHAT_ID")
+    line("env", bool(token and chat),
+         f"TELEGRAM_BOT_TOKEN {'set' if token else 'MISSING'} · "
+         f"TELEGRAM_CHAT_ID {'set' if chat else 'MISSING'}")
+
+    line("exchange keys", None, "none configured — phase 1 reads public endpoints only")
+
+    source = cfg.path.read_text(encoding="utf-8")
+    leaked = _secret_patterns(source)
+    line("config", not leaked,
+         "no credentials in config.yaml" if not leaked else f"credential-like keys: {leaked}")
+
+    ignore = MONITOR_DIR / ".gitignore"
+    ignored = ignore.exists() and ".env" in ignore.read_text(encoding="utf-8").split()
+    line("gitignore", ignored, ".env is excluded" if ignored else "monitor/.gitignore must list .env")
+
+    installed = [lib for lib in SIGNING_LIBS if importlib.util.find_spec(lib)]
+    line("dependencies", not installed,
+         "no wallet-signing library" if not installed else f"installed: {installed}")
+
+    hits = _scan_sources()
+    line("source scan", not hits, "no route names for trading or moving funds" if not hits else f"found: {hits}")
+
+    notifier = Notifier(cfg, Store(cfg.db_path))
+    if token:
+        try:
+            me = notifier.get_me()
+            line("telegram", True, f"@{me['result'].get('username')} reachable")
+        except NotifyError as exc:
+            line("telegram", None, str(exc))
+    else:
+        line("telegram", None, "token not set, delivery unverified")
+
+    if failures:
+        print(f"\nread-only check FAILED: {', '.join(failures)}")
+        return 1
+    print("\nread-only confirmed")
+    return 0
+
+
+def _secret_patterns(text: str) -> list[str]:
+    found: list[str] = []
+    for line in text.splitlines():
+        key = line.split(":", 1)[0].strip() if ":" in line else ""
+        if key and SECRET_KEY_RE.search(key):
+            found.append(key)
+    return found
+
+
+def _scan_sources() -> list[str]:
+    root = Path(__file__).resolve().parents[1]
+    hits: list[str] = []
+    for path in root.rglob("*.py"):
+        text = path.read_text(encoding="utf-8", errors="replace")
+        for name in FORBIDDEN:
+            if "/" + name in text or f"'{name}?" in text:
+                hits.append(f"{path.name}:{name}")
+    return hits
+
+
+# ---------------------------------------------------------------- main
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="monitor", description="Read-only crypto monitor.")
+    parser.add_argument("--config", help="path to config.yaml (default: monitor/config.yaml)")
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("once", help="fetch, evaluate, alert if needed, store a snapshot")
+    sub.add_parser("status", help="last success per source, current values, rules armed")
+    sub.add_parser("digest", help="send the alerts held by quiet hours or the hourly cap")
+    sub.add_parser("test-alert", help="send one fake critical alert to the chat")
+    sub.add_parser("check-keys", help="confirm the program is read-only")
+    args = parser.parse_args(argv)
+
+    try:
+        cfg = load_config(args.config)
+    except ConfigError as exc:
+        return _fail(str(exc))
+
+    if not cfg.wallet.configured:
+        print(
+            f"warning: wallet '{cfg.wallet.label}' has no valid bsc address in config.yaml;"
+            " balance-dependent checks will report unavailable.",
+            file=sys.stderr,
+        )
+
+    if args.command == "once":
+        return cmd_once(cfg)
+    if args.command == "status":
+        return cmd_status(cfg)
+    if args.command == "digest":
+        return cmd_digest(cfg)
+    if args.command == "test-alert":
+        return cmd_test_alert(cfg)
+    if args.command == "check-keys":
+        return cmd_check_keys(cfg)
+    return _fail(f"unknown command {args.command}")

@@ -1,0 +1,2 @@
+# Test-only. Runtime dependencies live in requirements.txt and are unchanged.
+pytest>=8.0
