@@ -11,7 +11,8 @@ BIN="$HOME/.local/bin/supercronic"
 URL="https://github.com/aptible/supercronic/releases/latest/download/supercronic-linux-amd64"
 PIDFILE="$HOME/.local/share/crypto-monitor/supercronic.pid"
 LOG="$DIR/logs/supercronic.log"
-MAX_LOG_BYTES="${MAX_LOG_BYTES:-4194304}"   # 4 MiB per log, one .1 kept beside it
+MAX_LOG_BYTES="${MAX_LOG_BYTES:-4194304}"   # rotate a log past 4 MiB
+KEEP_ROTATED=5                             # and keep this many dated files per log
 
 # A recorded pid proves nothing on its own: after a restore it can belong to an
 # unrelated process, and a stopped runner stays a zombie here (this machine's
@@ -95,23 +96,41 @@ stop() {
 
 log_size() { stat -c %s "$1" 2>/dev/null || echo 0; }
 
-# Keeps the two logs under MAX_LOG_BYTES by keeping one .1 beside each, so the
-# disk cost is bounded at 2x the cap per log. A poll opens logs/poll.log for the
-# length of its run and closes it, so moving it between runs loses nothing; the
-# runner keeps logs/supercronic.log open, and only its own supervision lines go
-# there, so that one is copied and truncated in place.
+# Keeps the newest KEEP_ROTATED dated files of one log. Globs expand in name
+# order and the names are UTC timestamps, so the oldest sort first and any
+# legacy .1 file is dropped first of all.
+prune() {  # $1: the live log path, e.g. .../poll.log
+  local files=("$1".*) i excess
+  [ -e "${files[0]}" ] || return 0
+  excess=$(( ${#files[@]} - KEEP_ROTATED ))
+  for (( i = 0; i < excess; i++ )); do rm -f "${files[i]}"; done
+}
+
+# Keeps each log under MAX_LOG_BYTES with up to KEEP_ROTATED dated files beside
+# it, so disk use is bounded at (KEEP_ROTATED + 1) x the cap. A poll opens
+# logs/poll.log for the length of its run and closes it, so moving it between
+# runs loses nothing; the runner keeps logs/supercronic.log open, and only its
+# own supervision lines go there, so that one is copied and truncated in place.
 rotate() {
-  local size
+  local size stamp
   mkdir -p "$DIR/logs"
+  # Dated names collide within a second, and a collision would overwrite the
+  # older file, so step to the next free second first.
+  stamp="$(date -u +%Y%m%dT%H%M%S)"
+  while [ -e "$DIR/logs/poll.log.$stamp" ] || [ -e "$LOG.$stamp" ]; do
+    sleep 1
+    stamp="$(date -u +%Y%m%dT%H%M%S)"
+  done
   # The jobs hold logs/poll.lock for a whole run and open poll.log inside it,
   # so taking the same lock is the only safe way to move the log.
   exec 9>>"$DIR/logs/poll.lock"   # append: never truncate the file others lock
   size="$(log_size "$DIR/logs/poll.log")"
   if [ "$size" -ge "$MAX_LOG_BYTES" ]; then
     if flock -n 9; then
-      mv -f "$DIR/logs/poll.log" "$DIR/logs/poll.log.1"
+      mv -f "$DIR/logs/poll.log" "$DIR/logs/poll.log.$stamp"
       : > "$DIR/logs/poll.log"
-      echo "rotated poll.log ($size bytes) to poll.log.1"
+      prune "$DIR/logs/poll.log"
+      echo "rotated poll.log ($size bytes) to poll.log.$stamp"
     else
       echo "poll.log is $size bytes but a run holds the lock; rotating next slot"
     fi
@@ -120,9 +139,10 @@ rotate() {
 
   size="$(log_size "$LOG")"
   if [ "$size" -ge "$MAX_LOG_BYTES" ]; then
-    cp -f "$LOG" "$LOG.1"
+    cp -f "$LOG" "$LOG.$stamp"
     : > "$LOG"
-    echo "rotated supercronic.log ($size bytes) to supercronic.log.1"
+    prune "$LOG"
+    echo "rotated supercronic.log ($size bytes) to supercronic.log.$stamp"
   fi
 }
 
