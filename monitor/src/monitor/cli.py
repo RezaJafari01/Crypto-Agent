@@ -9,7 +9,7 @@ import sys
 from datetime import timedelta
 from pathlib import Path
 
-from . import __version__
+from . import __version__, heartbeat
 from .config import MONITOR_DIR, SECRET_KEY_RE, Config, ConfigError, load_config
 from .fetch.balances import BalanceFetchError, fetch_balances
 from .fetch.lp import LPFetchError, Position, apply_prices, fetch_positions
@@ -173,6 +173,13 @@ def cmd_once(cfg: Config) -> int:
 
         if not events:
             print("alerts      none this run (silence is the expected case)")
+
+        # Sent last, so a ping means a run got all the way through. It is
+        # reported, never raised: the heartbeat service failing is not a reason
+        # for this run to look like it failed.
+        problem = heartbeat.ping()
+        if problem:
+            print(f"heartbeat   not sent ({problem})")
         return 0
 
 
