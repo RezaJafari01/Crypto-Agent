@@ -1,15 +1,21 @@
 """The heartbeat: sent when configured, skipped when not, and never fatal.
 
+A run that could not read its data pings the check's /fail URL, so the check
+says which of the two happened instead of only that the scheduler is alive.
+
 No network: requests.get is replaced here, and the exit-code test runs the real
 `monitor once` with only its fetches and its notifier stubbed.
 """
 
 from __future__ import annotations
 
+import dataclasses
+
 import pytest
 import requests
 
 from monitor import cli, heartbeat
+from monitor.fetch.prices import Quote
 
 PING_URL = "https://hc-ping.com/00000000-0000-0000-0000-000000000000"
 
@@ -109,3 +115,129 @@ def test_a_successful_run_pings_after_its_work(monkeypatch, capsys, cfg):
     assert cli.cmd_once(cfg) == 0
     assert pings == [PING_URL]
     assert "heartbeat   not sent" not in capsys.readouterr().out
+
+
+# ------------------------------------------- a run that could not read its data
+def _recording_pings(monkeypatch) -> list[str]:
+    """Configure a heartbeat whose requests land in a list the test can read."""
+    seen: list[str] = []
+    monkeypatch.setenv(heartbeat.ENV_VAR, PING_URL)
+    monkeypatch.setattr(
+        heartbeat.requests, "get",
+        lambda url, **kwargs: (seen.append(url), Reply(200))[1],
+    )
+    return seen
+
+
+def _raising(exc: Exception):
+    def boom(*args, **kwargs):
+        raise exc
+
+    return boom
+
+
+def _quiet_fetches(monkeypatch):
+    """The reads a test is not exercising: both succeed, and there is no lp venue."""
+    monkeypatch.setattr(cli, "fetch_prices", lambda _cfg: ([], []))
+    monkeypatch.setattr(cli, "fetch_balances", lambda _cfg: {})
+    monkeypatch.setattr(cli, "fetch_positions", lambda _cfg: ([], []))
+
+
+def test_a_dead_price_feed_pings_the_failure_url(monkeypatch, capsys, cfg):
+    pings = _recording_pings(monkeypatch)
+    _quiet_fetches(monkeypatch)
+    monkeypatch.setattr(cli, "fetch_prices", _raising(cli.PriceFetchError("defillama unreachable")))
+
+    assert cli.cmd_once(cfg) == 0
+    assert pings == [PING_URL + "/fail"]
+    assert "heartbeat   sent /fail (prices unavailable this run)" in capsys.readouterr().out
+
+
+def test_a_missing_quote_counts_as_an_unread_price(monkeypatch, capsys, cfg):
+    pings = _recording_pings(monkeypatch)
+    _quiet_fetches(monkeypatch)
+    monkeypatch.setattr(cli, "fetch_prices", lambda _cfg: ([], ["ASTER"]))
+
+    assert cli.cmd_once(cfg) == 0
+    assert pings == [PING_URL + "/fail"]
+    out = capsys.readouterr().out
+    assert "no price returned for: ASTER" in out
+    assert "heartbeat   sent /fail (prices unavailable this run)" in out
+
+
+def test_an_unreadable_wallet_pings_the_failure_url(monkeypatch, capsys, cfg):
+    pings = _recording_pings(monkeypatch)
+    _quiet_fetches(monkeypatch)
+    monkeypatch.setattr(cli, "fetch_balances", _raising(cli.BalanceFetchError("bsc rpc timeout")))
+
+    assert cli.cmd_once(cfg) == 0
+    assert pings == [PING_URL + "/fail"]
+    assert "heartbeat   sent /fail (balances unavailable this run)" in capsys.readouterr().out
+
+
+def test_an_unreadable_lp_pings_the_failure_url(monkeypatch, capsys, cfg):
+    pings = _recording_pings(monkeypatch)
+    _quiet_fetches(monkeypatch)
+    monkeypatch.setattr(cli, "fetch_positions", _raising(cli.LPFetchError("pancake api down")))
+
+    assert cli.cmd_once(cfg) == 0
+    assert pings == [PING_URL + "/fail"]
+    assert "heartbeat   sent /fail (lp unavailable this run)" in capsys.readouterr().out
+
+
+def test_unread_pool_figures_alone_are_enough_to_report_failure(
+    monkeypatch, capsys, cfg, position
+):
+    """The positions read and were valued; the pool figures did not arrive."""
+    pings = _recording_pings(monkeypatch)
+    _quiet_fetches(monkeypatch)
+    with_venue = dataclasses.replace(cfg, venues=[{"kind": "lp"}])
+    quotes = [
+        Quote("CAKE", 2.0, "2026-11-30T00:00:00Z"),
+        Quote("USDT", 1.0, "2026-11-30T00:00:00Z"),
+    ]
+    monkeypatch.setattr(cli, "fetch_prices", lambda _cfg: (quotes, []))
+    monkeypatch.setattr(cli, "fetch_positions", lambda _cfg: ([position()], []))
+    monkeypatch.setattr(
+        cli, "fetch_pool_stats", _raising(cli.PoolStatsError("pool api down"))
+    )
+
+    assert cli.cmd_once(with_venue) == 0
+    assert pings == [PING_URL + "/fail"]
+    out = capsys.readouterr().out
+    # Only the pool figures are missing, so only they are named.
+    assert "heartbeat   sent /fail (pool stats unavailable this run)" in out
+
+
+def test_no_url_means_no_failure_ping_even_when_a_read_failed(monkeypatch, capsys, cfg):
+    def never(*args, **kwargs):
+        raise AssertionError("an unset heartbeat must not make a request")
+
+    monkeypatch.setattr(heartbeat.requests, "get", never)
+    _quiet_fetches(monkeypatch)
+    monkeypatch.setattr(cli, "fetch_prices", _raising(cli.PriceFetchError("down")))
+
+    assert cli.cmd_once(cfg) == 0
+    assert "heartbeat" not in capsys.readouterr().out
+
+
+def test_a_failure_url_is_used_and_never_doubled(monkeypatch):
+    seen = _recording_pings(monkeypatch)
+
+    assert heartbeat.ping(failed=True) == ""
+    monkeypatch.setenv(heartbeat.ENV_VAR, PING_URL + "/")
+    assert heartbeat.ping(failed=True) == ""
+    assert seen == [PING_URL + "/fail", PING_URL + "/fail"]
+
+
+def test_a_failed_failure_ping_still_leaves_the_run_at_zero(monkeypatch, capsys, cfg):
+    """The route to /fail being unreachable must not fail the run that used it."""
+    monkeypatch.setenv(heartbeat.ENV_VAR, PING_URL)
+    monkeypatch.setattr(heartbeat.requests, "get", _raising(requests.ConnectionError("hc down")))
+    _quiet_fetches(monkeypatch)
+    monkeypatch.setattr(cli, "fetch_prices", _raising(cli.PriceFetchError("defillama unreachable")))
+
+    assert cli.cmd_once(cfg) == 0
+    out = capsys.readouterr().out
+    assert "heartbeat   not sent (ConnectionError: hc down)" in out
+    assert "prices      unavailable as of" in out
