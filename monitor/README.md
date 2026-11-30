@@ -17,6 +17,11 @@ All commands below run from this directory.
 unusable, so after a workspace restore that one command is enough to bring the
 runner back. Secrets live in `.env`, which is gitignored.
 
+With `HEARTBEAT_URL` set, each run reports to healthchecks.io at its end: the
+plain ping when every read worked, the check's `/fail` URL when a wallet, price
+or lp read came back unavailable — the run prints which ones in `logs/poll.log`.
+A ping therefore means the scheduler is alive, not that the numbers are fresh.
+
 ## Tests
 
     .venv/bin/python -m pip install -r requirements-dev.txt   # by hand, once

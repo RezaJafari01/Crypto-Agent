@@ -92,6 +92,10 @@ def cmd_once(cfg: Config) -> int:
 
         quotes = []
         missing: list[str] = []
+        # Every read that came back unavailable this run, by name. The heartbeat
+        # takes these: a run that could not read its own data reports failure
+        # instead of pinging all well, and names what was missing.
+        gaps: list[str] = []
 
         try:
             quotes, missing = fetch_prices(cfg)
@@ -104,9 +108,11 @@ def cmd_once(cfg: Config) -> int:
         except PriceFetchError as exc:
             store.mark_failure(PRICE_SOURCE, str(exc))
             print(f"prices      unavailable as of {utc_now()} ({exc})")
+            gaps.append("prices")
 
         if missing:
             print(f"            no price returned for: {', '.join(sorted(missing))}")
+            gaps.append("prices")
 
         # -- wallet balances ------------------------------------------------
         wallet_source = f"wallet:{cfg.wallet.label}"
@@ -132,9 +138,16 @@ def cmd_once(cfg: Config) -> int:
         except BalanceFetchError as exc:
             failures = store.mark_failure(wallet_source, str(exc))
             print(f"balances    unavailable as of {utc_now()} ({exc}) [{failures} in a row]")
+            gaps.append("balances")
 
         # -- lp positions ---------------------------------------------------
         positions, lp_complete, pool_stats = _read_lp(store, cfg, quotes)
+        if not lp_complete:
+            gaps.append("lp")
+        # Only when a position was read: with none to read, no pool figures were
+        # owed and an empty dict is the real answer rather than a failure.
+        if positions and not pool_stats:
+            gaps.append("pool stats")
 
         # -- portfolio total ------------------------------------------------
         # Only a complete lp read is summed. A position that failed to read or
@@ -174,12 +187,16 @@ def cmd_once(cfg: Config) -> int:
         if not events:
             print("alerts      none this run (silence is the expected case)")
 
-        # Sent last, so a ping means a run got all the way through. It is
+        # Sent last, so a ping means a run got all the way through, and a /fail
+        # ping means it got through without being able to read everything. It is
         # reported, never raised: the heartbeat service failing is not a reason
         # for this run to look like it failed.
-        problem = heartbeat.ping()
+        gaps = list(dict.fromkeys(gaps))
+        problem = heartbeat.ping(failed=bool(gaps))
         if problem:
             print(f"heartbeat   not sent ({problem})")
+        elif gaps and heartbeat.heartbeat_url():
+            print(f"heartbeat   sent /fail ({', '.join(gaps)} unavailable this run)")
         return 0
 
 
