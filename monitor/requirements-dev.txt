@@ -1,2 +1,5 @@
-# Test-only. Runtime dependencies live in requirements.txt and are unchanged.
+# Test-only. Pulls in the runtime dependencies too, so one command sets up a
+# venv that runs both the monitor and its suite. `bin/schedule start` rebuilds
+# .venv from requirements.txt alone, so this has to be installed by hand.
+-r requirements.txt
 pytest>=8.0
