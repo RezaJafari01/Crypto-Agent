@@ -39,6 +39,9 @@ start() {
     return 0
   fi
   rm -f "$PIDFILE"
+  # Bare on purpose: its failure must abort start under set -e, and wrapping it
+  # in `|| ...` would switch set -e off inside it and hide a failed pip.
+  ensure_venv
 
   if [ ! -x "$BIN" ]; then
     mkdir -p "${BIN%/*}"
@@ -92,6 +95,41 @@ stop() {
   kill -9 "$pid" 2>/dev/null || true
   rm -f "$PIDFILE"
   echo "killed $pid after waiting 60s for it to finish" >&2
+}
+
+# A restore brings back the repo and the database but not .venv, because a
+# checkpoint leaves out what can be rebuilt. So start rebuilds it, and coming
+# back after a restore is one command instead of a venv and a pip by hand.
+#
+# The probe asks the interpreter itself whether it can run a job: it imports the
+# three packages the code needs and refuses anything older than python 3.11. A
+# directory test would pass a half-built venv and start a runner whose every
+# poll dies on ImportError. It costs about a tenth of a second, once per start.
+# Its failure output is redirected only on the fast path; see ensure_venv.
+venv_check() {  # $1: path to the venv's python
+  "$1" -c 'import sys, yaml, requests, dotenv
+if sys.version_info < (3, 11):
+    sys.exit("needs python 3.11+, this venv is %s" % ".".join(map(str, sys.version_info[:3])))'
+}
+
+ensure_venv() {
+  local py="$DIR/.venv/bin/python"
+  if [ -x "$py" ] && venv_check "$py" >/dev/null 2>&1; then
+    return 0
+  fi
+  echo "rebuilding $DIR/.venv (missing, incomplete, or not python 3.11+)"
+  python3 -m venv "$DIR/.venv" \
+    || { echo "could not create $DIR/.venv; is python3 with python3-venv installed?" >&2; return 1; }
+  "$py" -m pip install --disable-pip-version-check -q -r "$DIR/requirements.txt" \
+    || { echo "could not install $DIR/requirements.txt; is PyPI reachable?" >&2; return 1; }
+  # Check what was built rather than what was attempted: pip can report success
+  # and still leave this interpreter unable to import its packages, and then the
+  # runner would come up looking healthy while every poll died.
+  if ! venv_check "$py"; then
+    echo "rebuilt $DIR/.venv but it still cannot run a job; see the error above" >&2
+    return 1
+  fi
+  echo "rebuilt $DIR/.venv from requirements.txt"
 }
 
 log_size() { stat -c %s "$1" 2>/dev/null || echo 0; }
