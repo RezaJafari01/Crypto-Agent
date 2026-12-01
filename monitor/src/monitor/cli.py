@@ -683,6 +683,14 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("check-keys", help="confirm the program is read-only")
     args = parser.parse_args(argv)
 
+    # A run the crontab's timeout kills would otherwise die before its own ping,
+    # leaving the check to notice only after its period and grace had passed.
+    # Only the two scheduled commands: killing `status` or `test-alert` by hand
+    # is not the poll failing, and must not turn the check red. Installed here
+    # rather than at import, so importing the package never rewires signals.
+    if args.command in ("once", "digest"):
+        heartbeat.fail_on_terminate()
+
     try:
         cfg = load_config(args.config)
     except ConfigError as exc:

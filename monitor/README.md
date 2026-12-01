@@ -34,13 +34,15 @@ was refused. Two things follow.
 **The lock is not left behind:**
 `flock` holds `logs/poll.lock` through an open descriptor and the kernel drops it
 when the holder dies, so the next tick takes it straight away — the file itself
-stays, but only as a name. **The heartbeat gets nothing:** a killed run exits
-before it can ping, so neither the plain ping nor `/fail` goes out, and what the
-service records is silence. That is a late check rather than a false green — it
-turns red once the check's period plus grace time pass with no ping — so a
-wedge shows up as a check that went quiet at the same time `logs/poll.log`
-stops growing. Whatever the run had written before the kill stays in the log;
-nothing is resumed, the next run reads everything again.
+stays, but only as a name. **The heartbeat reports the kill:** the run catches
+TERM and pings `/fail` before it exits, because a killed run is a run that did
+not finish and silence would leave the check red only after its period and grace
+had passed. So a wedge shows up within seconds, with `logs/poll.log` stopping
+mid-block as the local evidence beside it. Only the KILL that follows a refused
+TERM goes unreported — nothing can ping from there — and that case falls back to
+what the check was built for: no ping at all, red once period plus grace is up.
+Whatever the run had written before the kill stays in the log; nothing is
+resumed, the next run reads everything again.
 
 ## Tests
 

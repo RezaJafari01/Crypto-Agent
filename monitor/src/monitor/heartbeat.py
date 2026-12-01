@@ -9,6 +9,13 @@ failed still finishes, so it would report all well while the digest had nothing
 fresh in it. A run that ends with a read unavailable pings the check's /fail URL
 instead, so the service goes red for the same reason the run's output gives.
 
+A run can also be killed before it reaches the ping at all: the crontab gives it
+five minutes and TERM if it overruns. Silence there would only turn the check red
+once its period and grace had gone by, so the signal is caught and reported as a
+failure first — a killed run is a run that did not finish, which is the same news
+`/fail` already carries. A KILL that follows a refused TERM cannot be caught, so
+that one still ends in silence.
+
 The ping is best-effort on purpose. A heartbeat service being unreachable says
 nothing about the data this run just read, so every failure comes back as a
 short reason for the run's own output instead of an exception.
@@ -17,6 +24,7 @@ short reason for the run's own output instead of an exception.
 from __future__ import annotations
 
 import os
+import signal
 
 import requests
 
@@ -54,3 +62,20 @@ def ping(
     if not resp.ok:
         return f"HTTP {resp.status_code}"
     return ""
+
+
+def _on_terminate(signum: int, frame) -> None:  # noqa: ARG001 - signal handler shape
+    """Report the kill, then exit the way the signal meant to.
+
+    The ping is the point: without it a killed run is indistinguishable from a
+    scheduler that stopped, and the check waits out its period and grace before
+    saying anything. The exit code keeps `128 + signum`, the shell's convention
+    for dying on a signal, so a caller still sees a kill rather than a clean 0.
+    """
+    ping(failed=True)
+    raise SystemExit(128 + signum)
+
+
+def fail_on_terminate() -> None:
+    """Have this run ping /fail if it is killed before its own ping."""
+    signal.signal(signal.SIGTERM, _on_terminate)

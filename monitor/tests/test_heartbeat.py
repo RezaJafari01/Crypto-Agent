@@ -10,6 +10,8 @@ No network: requests.get is replaced here, and the exit-code test runs the real
 from __future__ import annotations
 
 import dataclasses
+import os
+import signal
 
 import pytest
 import requests
@@ -228,6 +230,75 @@ def test_a_failure_url_is_used_and_never_doubled(monkeypatch):
     monkeypatch.setenv(heartbeat.ENV_VAR, PING_URL + "/")
     assert heartbeat.ping(failed=True) == ""
     assert seen == [PING_URL + "/fail", PING_URL + "/fail"]
+
+
+# ------------------------------------------- a run the guard kills at five minutes
+def test_the_real_signal_reaches_the_handler(monkeypatch):
+    """Not just the function: SIGTERM delivered to this process lands on it."""
+    seen = _recording_pings(monkeypatch)
+    previous = signal.getsignal(signal.SIGTERM)
+    try:
+        heartbeat.fail_on_terminate()
+        # Checked before the kill: with no handler installed this test would
+        # take the interpreter down instead of failing.
+        assert signal.getsignal(signal.SIGTERM) is heartbeat._on_terminate
+        with pytest.raises(SystemExit) as exit:
+            os.kill(os.getpid(), signal.SIGTERM)
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+    assert exit.value.code == 143
+    assert seen == [PING_URL + "/fail"]
+
+
+def test_a_signal_mid_run_escapes_the_runs_own_error_handling(monkeypatch, cfg):
+    """The run catches every fetch error; it must not catch its own death."""
+    seen = _recording_pings(monkeypatch)
+
+    def killed(_cfg):
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    previous = signal.getsignal(signal.SIGTERM)
+    try:
+        heartbeat.fail_on_terminate()
+        assert signal.getsignal(signal.SIGTERM) is heartbeat._on_terminate
+        monkeypatch.setattr(cli, "fetch_prices", killed)   # the kill lands mid-poll
+        with pytest.raises(SystemExit) as exit:
+            cli.cmd_once(cfg)
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+    assert exit.value.code == 143
+    assert seen == [PING_URL + "/fail"]
+
+
+def test_the_handler_is_installed_for_the_scheduled_commands_only(monkeypatch, cfg):
+    """A killed `status` says nothing about the poll, so it must not report /fail."""
+    installed: list[tuple[int, object]] = []
+    monkeypatch.setattr(heartbeat.signal, "signal", lambda sig, fn: installed.append((sig, fn)))
+    monkeypatch.setattr(cli, "cmd_once", lambda _cfg: 0)
+    monkeypatch.setattr(cli, "cmd_digest", lambda _cfg: 0)
+
+    for command in ("once", "digest"):
+        installed.clear()
+        cli.main(["--config", str(cfg.path), command])
+        assert (signal.SIGTERM, heartbeat._on_terminate) in installed
+
+    installed.clear()
+    cli.main(["--config", str(cfg.path), "status"])
+    assert installed == []
+
+
+def test_a_terminated_run_without_a_url_exits_without_a_request(monkeypatch):
+    def never(*args, **kwargs):
+        raise AssertionError("an unset heartbeat must not make a request")
+
+    monkeypatch.setattr(heartbeat.requests, "get", never)
+
+    with pytest.raises(SystemExit) as exit:
+        heartbeat._on_terminate(signal.SIGTERM, None)
+
+    assert exit.value.code == 143
 
 
 def test_a_failed_failure_ping_still_leaves_the_run_at_zero(monkeypatch, capsys, cfg):
