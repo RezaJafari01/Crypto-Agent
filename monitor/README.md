@@ -20,7 +20,9 @@ runner back. Secrets live in `.env`, which is gitignored.
 With `HEARTBEAT_URL` set, each run reports to healthchecks.io at its end: the
 plain ping when every read worked, the check's `/fail` URL when a wallet, price
 or lp read came back unavailable — the run prints which ones in `logs/poll.log`.
-A ping therefore means the scheduler is alive, not that the numbers are fresh.
+A plain ping therefore means that run got every read it asked for, so a green
+check is evidence the numbers in the log are complete — not that they are fresh:
+they are as old as that run, up to one poll interval.
 
 ## Tests
 
