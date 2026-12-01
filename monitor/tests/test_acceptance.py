@@ -1,6 +1,8 @@
 """Phase 1 acceptance checks, one per promise the spec makes.
 
 Run from the repo root:  monitor/.venv/bin/python -m pytest monitor/tests -q
+pytest is in monitor/requirements-dev.txt, not the runtime venv: install it once
+with  monitor/.venv/bin/python -m pip install -r monitor/requirements-dev.txt
 No network and no real Telegram: every fetch and send is replaced here.
 
 Rule events go through Notifier.deliver, not just evaluate(), because that is
