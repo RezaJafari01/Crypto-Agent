@@ -1,6 +1,8 @@
 """Phase 2 checks: lp amounts, fee-growth accrual and the range rule.
 
 Run from the repo root:  monitor/.venv/bin/python -m pytest monitor/tests -q
+pytest is in monitor/requirements-dev.txt, not the runtime venv: install it once
+with  monitor/.venv/bin/python -m pip install -r monitor/requirements-dev.txt
 No network: the values below are what the chain returned for the real positions
 on 28 Nov 2026, kept here so the maths is pinned to something it did not invent.
 """

@@ -1,6 +1,8 @@
 """The pool fee-apr collapse rule: its line, its hold, and its silence.
 
 Run from the repo root:  monitor/.venv/bin/python -m pytest monitor/tests -q
+pytest is in monitor/requirements-dev.txt, not the runtime venv: install it once
+with  monitor/.venv/bin/python -m pip install -r monitor/requirements-dev.txt
 No network: the reads below are stored straight into the database, which is the
 same place the rule reads them from after a real poll.
 """
