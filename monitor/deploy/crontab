@@ -9,11 +9,19 @@
 
 # flock makes the run hold logs/poll.lock and open poll.log inside it, so
 # rotation can never move the log out from under a run in progress.
-*/15 * * * * cd "$MONITOR_DIR" && flock logs/poll.lock sh -c 'bin/monitor once >> logs/poll.log 2>&1'
+#
+# timeout is inside the lock so it kills the run, not the lock holder: shared
+# names are released on death, but a wedged run is what has to go. Without it
+# supercronic sees the job still running and skips every later tick, so one hung
+# fetch costs the monitor every poll after it. A poll takes ~20s; five minutes
+# means 300 is a hang, and -k 10 follows a refused TERM with a KILL. Both jobs
+# carry the guard: either one holds poll.lock, so a hung digest would stall
+# every poll behind it just the same.
+*/15 * * * * cd "$MONITOR_DIR" && flock logs/poll.lock sh -c 'timeout -k 10 300 bin/monitor once >> logs/poll.log 2>&1'
 
 # 08:00 in London all year, including BST.
 CRON_TZ=Europe/London
-0 8 * * * cd "$MONITOR_DIR" && flock logs/poll.lock sh -c 'bin/monitor digest >> logs/poll.log 2>&1'
+0 8 * * * cd "$MONITOR_DIR" && flock logs/poll.lock sh -c 'timeout -k 10 300 bin/monitor digest >> logs/poll.log 2>&1'
 
 # Keep the logs bounded: rotate past 4 MiB, keeping 5 dated files each. Minutes
 # 5/20/35/50 sit after each poll has finished, and rotate skips if the lock says

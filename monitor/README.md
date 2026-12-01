@@ -24,6 +24,24 @@ A plain ping therefore means that run got every read it asked for, so a green
 check is evidence the numbers in the log are complete — not that they are fresh:
 they are as old as that run, up to one poll interval.
 
+A run is also killed if it wedges. Both jobs in `deploy/crontab` — the 15-minute
+poll and the 08:00 digest — run under `timeout -k 10 300`, because a poll takes
+about 20 seconds and a run that outlives five minutes is hung; supercronic counts
+a still-running job as one to skip, so an unguarded hang costs every later tick,
+not just its own, and both jobs take the same lock, so a hung digest stalls the
+polls behind it too. TERM goes to the run, then KILL after ten seconds if that
+was refused. Two things follow.
+**The lock is not left behind:**
+`flock` holds `logs/poll.lock` through an open descriptor and the kernel drops it
+when the holder dies, so the next tick takes it straight away — the file itself
+stays, but only as a name. **The heartbeat gets nothing:** a killed run exits
+before it can ping, so neither the plain ping nor `/fail` goes out, and what the
+service records is silence. That is a late check rather than a false green — it
+turns red once the check's period plus grace time pass with no ping — so a
+wedge shows up as a check that went quiet at the same time `logs/poll.log`
+stops growing. Whatever the run had written before the kill stays in the log;
+nothing is resumed, the next run reads everything again.
+
 ## Tests
 
     .venv/bin/python -m pip install -r requirements-dev.txt   # by hand, once
