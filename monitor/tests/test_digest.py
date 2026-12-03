@@ -137,6 +137,18 @@ def test_a_sum_of_rows_read_at_different_times_is_stamped_with_the_oldest(cfg_wi
     assert invented_numbers(text, allowed_numbers(facts)) == []
 
 
+def test_a_single_position_reads_as_one_position_with_its_own_time(cfg_with_rates, seeded):
+    """One row is not a sum: the sentence says so and carries that row's read time."""
+    with Store(cfg_with_rates.db_path) as store:
+        store.record_snapshot("lp:9", "value_usd", 300.0, "USD", "2026-11-20T00:00:00Z")
+
+    facts = collect_facts(cfg_with_rates, seeded)
+    text = templated_summary(cfg_with_rates, facts, gaps=[])
+    assert "One lp position is worth $300.00, read 2026-11-20T00:00:00Z." in text
+    assert "lp positions hold" not in text and "between" not in text
+    assert invented_numbers(text, allowed_numbers(facts)) == []
+
+
 def test_the_model_payload_omits_the_time_a_figure_does_not_have(cfg_with_rates, seeded, monkeypatch):
     """The count has no single read, so the snapshot the model sees says no read_at for it."""
     with Store(cfg_with_rates.db_path) as store:
