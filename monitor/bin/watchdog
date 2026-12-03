@@ -1,0 +1,391 @@
+#!/usr/bin/env bash
+# Usage: monitor/bin/watchdog [start|stop|status|run]   (default: start)
+#
+# Keeps the 15-minute runner alive without an init system. This machine's pid 1
+# is `sleep infinity` and it has no cron, systemd or supervisor, so nothing here
+# survives a reboot on its own — but a runner that died while the machine stayed
+# up can be brought back within a minute, and that is the failure that has
+# actually cost coverage so far.
+#
+# Two things are checked, because they fail differently:
+#   * supercronic is gone (crashed, killed, never started): start it again.
+#   * supercronic is alive but the schedule has stopped producing runs (its
+#     scheduler wedged, or a job has held the lock since): restart it.
+# A wedged *child* that outlives the restart still holds logs/poll.lock, so the
+# restart can fail to clear that one case; the crontab's timeout is what is
+# meant to prevent it, and this script does not restart forever while waiting for
+# that to happen: after three fruitless restarts it stops and says STALLED,
+# naming the lock, instead of logging "restarted" every five minutes. That count
+# is kept in the state directory, because a watchdog restart is exactly when
+# somebody is looking and should not reset the evidence to zero.
+#
+# Restarts are rate limited: a runner that dies every minute is a broken runner,
+# and restarting it in a tight loop only fills the log and the disk.
+#
+# Stopping the watchdog leaves the runner running; `bin/schedule stop` is a
+# separate decision and is not made here.
+set -euo pipefail
+
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SCHEDULE="$DIR/bin/schedule"
+LOG="$DIR/logs/watchdog.log"
+LOCK="$DIR/logs/watchdog.lock"
+PIDFILE="$HOME/.local/share/crypto-monitor/watchdog.pid"
+POLL_LOG="$DIR/logs/poll.log"
+# The watchdog's own state, beside the runner's pid file: the stall count has to
+# outlive this process, or a stop/start would hand a wedged lock three fresh
+# restarts before STALLED came back.
+STATE_DIR="${PIDFILE%/*}"
+STALE_COUNT_FILE="$STATE_DIR/stale-restarts"
+
+INTERVAL="${INTERVAL:-60}"            # seconds between checks
+STALE_MINUTES="${STALE_MINUTES:-40}"  # no poll output this long means no poll is running
+STALE_RESTARTS_MAX="${STALE_RESTARTS_MAX:-3}"  # give up after this many fruitless restarts
+COOLDOWN="${COOLDOWN:-300}"           # never restart more often than this
+RETRY_AFTER_FAILURE="${RETRY_AFTER_FAILURE:-300}"
+GRACE_SECONDS="${GRACE_SECONDS:-}"  # empty: one poll interval; how long a restarted runner gets to write
+
+# Never let the logging kill the logger: a full disk would otherwise take the
+# watchdog down at the moment the monitor is least able to look after itself.
+say() { printf '%s watchdog %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" || true; }
+# For the lines that are also produced while computing a value, where stdout is
+# being captured by the caller.
+warn() { say "$*" >&2; }
+
+# How often the schedule is supposed to run, read from the schedule itself. The
+# crontab is the only place that says so, and a staleness threshold that
+# disagrees with it is either useless (too long to notice a wedge) or harmful
+# (short enough to restart a healthy runner on a slower schedule).
+crontab_poll_minutes() {
+  local line field
+  line="$(grep -F 'bin/monitor once' "$DIR/deploy/crontab" 2>/dev/null | head -1)" || return 1
+  [ -n "$line" ] || return 1
+  read -r field _ <<< "$line"
+  case "$field" in
+    \*/[0-9]*) echo "${field#\*/}" ;;
+    *) return 1 ;;
+  esac
+}
+
+# Never let the threshold fall below two poll intervals: one slow run is normal,
+# two missed runs in a row is the wedge this is looking for. Raising it and
+# logging the raise beats refusing to start, because a supervisor that exits on a
+# configuration disagreement leaves nothing watching at all, while a longer
+# patience than configured only costs time. The grace a restarted runner gets is
+# one interval, which is the point by which a healthy schedule would have written
+# again. That is deliberately tight: a poll taking longer than usual can be
+# mistaken for a restart that failed once, and the next check clears it as soon as
+# the run lands, so the cost is a restart that was not needed rather than an alarm
+# that never comes.
+init_thresholds() {
+  local interval floor
+  if ! interval="$(crontab_poll_minutes)"; then
+    warn "cannot read the poll interval from deploy/crontab; keeping ${STALE_MINUTES}m"
+    : "${GRACE_SECONDS:=$(( STALE_MINUTES * 60 ))}"
+    return 0
+  fi
+  floor=$(( interval * 2 ))
+  if [ "$STALE_MINUTES" -lt "$floor" ]; then
+    warn "STALE_MINUTES=${STALE_MINUTES}m is under twice the ${interval}m poll interval; using ${floor}m"
+    STALE_MINUTES="$floor"
+  fi
+  : "${GRACE_SECONDS:=$(( interval * 60 ))}"
+}
+
+# A recorded pid proves nothing on its own: after a restore it can belong to an
+# unrelated process, and a stopped watchdog lingers as a zombie here (pid 1 is
+# not an init, so nobody reaps it) while still answering kill -0. Trust a pid
+# only while it is alive, not a zombie, and actually running `watchdog run`.
+#
+# The match is on the trailing `watchdog run`, not on this directory's path:
+# `bash bin/watchdog run`, `./bin/watchdog run` and an absolute invocation are
+# the same supervisor, and matching the absolute path made a relative start
+# invisible to status and stop — which meant a second one could take the pid
+# file. The pid being tested always comes from that pid file, so a foreign
+# checkout's watchdog cannot be mistaken for this one.
+is_watchdog() {
+  local state
+  state="$(ps -p "$1" -o stat= 2>/dev/null)" || return 1
+  [ -n "$state" ] || return 1
+  case "$state" in Z*) return 1 ;; esac
+  ps -p "$1" -o args= 2>/dev/null | grep -qE '(^|/)watchdog run$'
+}
+
+running() {
+  [ -f "$PIDFILE" ] || return 1
+  local pid
+  pid="$(cat "$PIDFILE" 2>/dev/null)" || return 1
+  [ -n "$pid" ] && is_watchdog "$pid"
+}
+
+# How many seconds since the schedule last showed a sign of life. Every run
+# appends a report, so a quiet monitor still touches poll.log once per interval.
+#
+# The runner's own start counts as a sign of life too, and the later of the two
+# is what matters: a runner started a minute ago has not had a chance to write
+# yet, and a poll.log left over from before a restart would otherwise make every
+# fresh runner look dead and get it restarted in a loop. -1 means neither has
+# happened yet, so there is nothing to judge.
+poll_age() {
+  local pidfile="$HOME/.local/share/crypto-monitor/supercronic.pid"
+  local poll=-1 started=-1 newest now
+  [ -f "$POLL_LOG" ] && poll="$(stat -c %Y "$POLL_LOG" 2>/dev/null || echo -1)"
+  [ -f "$pidfile" ] && started="$(stat -c %Y "$pidfile" 2>/dev/null || echo -1)"
+  newest=$(( poll > started ? poll : started ))
+  if [ "$newest" -lt 0 ]; then
+    echo -1
+    return 0
+  fi
+  now="$(date +%s)"
+  echo $(( now - newest ))
+}
+
+# Has anything actually been written to poll.log since $1 (an epoch)? This is the
+# only honest sign that a run happened: the runner's pid file is rewritten by
+# every restart, so it reports "alive", not "working".
+poll_written_since() {
+  local mtime
+  [ -f "$POLL_LOG" ] || return 1
+  mtime="$(stat -c %Y "$POLL_LOG" 2>/dev/null)" || return 1
+  [ "$mtime" -ge "$1" ]
+}
+
+# Count and the epoch of the restart that produced it, so a fresh watchdog can
+# tell a stall that is still running from one that ended while it was down.
+save_stale_count() {
+  printf '%s %s\n' "$STALE_RESTARTS" "${LAST_RESTART:-0}" > "$STALE_COUNT_FILE" 2>/dev/null || true
+}
+
+clear_stale_count() {
+  STALE_RESTARTS=0
+  STALLED_NOTICE=0
+  STALLED_SAVED=""
+  rm -f "$STALE_COUNT_FILE" 2>/dev/null || true
+}
+
+load_stale_count() {
+  local count since
+  [ -f "$STALE_COUNT_FILE" ] || return 0
+  read -r count since < "$STALE_COUNT_FILE" || return 0
+  case "$count" in ''|*[!0-9]*) return 0 ;; esac
+  case "$since" in ''|*[!0-9]*) since=0 ;; esac
+  if [ "$count" -le 0 ]; then
+    return 0
+  fi
+  # Output newer than the counted restart means the stall ended while nothing was
+  # watching: the saved number describes a different problem now.
+  if [ "$since" -gt 0 ] && poll_written_since "$since"; then
+    say "discarding the saved restart count: output has been written since that restart"
+    rm -f "$STALE_COUNT_FILE"
+    return 0
+  fi
+  STALE_RESTARTS="$count"
+  STALLED_NOTICE=0
+  STALLED_SAVED=" (count restored from an earlier watchdog)"
+  LAST_RESTART="$since"
+  say "restored ${count} stale restart(s) from $STALE_COUNT_FILE"
+}
+
+# One pass. Returns non-zero when a start or restart was needed but failed, so
+# the caller can wait longer before trying again.
+LAST_RESTART=0
+LAST_NOTICE=0
+STALE_RESTARTS=0     # consecutive restarts that produced no new output
+STALLED_NOTICE=0     # STALLED has been logged for this stall already
+STALLED_SAVED=""     # note appended to STALLED when the count came from an earlier watchdog
+check() {
+  if ! "$SCHEDULE" status >/dev/null 2>&1; then
+    say "runner is not running; starting it"
+    if "$SCHEDULE" start; then
+      say "runner running as $(cat "$HOME/.local/share/crypto-monitor/supercronic.pid" 2>/dev/null || echo '?')"
+      clear_stale_count          # a runner that was down is a different failure; start counting again
+      return 0
+    fi
+    # start waits five seconds for the runner to appear and can lose that race
+    # on a busy machine, so look again before calling it a failure: backing off
+    # for five minutes on a runner that is actually up is worse than useless.
+    sleep 2
+    if "$SCHEDULE" status >/dev/null 2>&1; then
+      say "runner is up (start lost its race and reported otherwise)"
+      clear_stale_count
+      return 0
+    fi
+    say "start failed; will try again in ${RETRY_AFTER_FAILURE}s"
+    return 1
+  fi
+
+  local age now
+  age="$(poll_age)"
+  if [ "$age" -lt 0 ]; then
+    return 0                      # no poll has run yet; the next tick creates the log
+  fi
+  now="$(date +%s)"
+
+  # Only a run clears the stall count, never the runner's pid file: restarting
+  # rewrites that file, so treating it as recovery would clear the count on the
+  # very restart that failed to help, and STALLED would never be reached.
+  if [ "$STALE_RESTARTS" -gt 0 ] && poll_written_since "${LAST_RESTART:-0}"; then
+    say "poll output resumed after ${STALE_RESTARTS} stale restart(s); clearing the count"
+    clear_stale_count
+    return 0
+  fi
+
+  if [ "$STALE_RESTARTS" -gt 0 ]; then
+    # A runner this watchdog just restarted gets one poll interval to write; the
+    # ordinary threshold would otherwise not apply for another 40 minutes, since
+    # the restart itself made the pid file look fresh.
+    [ $(( now - LAST_RESTART )) -ge "$GRACE_SECONDS" ] || return 0
+  else
+    [ "$age" -gt $(( STALE_MINUTES * 60 )) ] || return 0
+  fi
+
+  if [ $(( now - LAST_RESTART )) -lt "$COOLDOWN" ]; then
+    # Once per cooldown, not once per check: a runner that stays wedged would
+    # otherwise write the same line every minute until someone reads the log.
+    if [ $(( now - LAST_NOTICE )) -ge "$COOLDOWN" ]; then
+      say "nothing written for ${age}s but a restart was too recent; waiting"
+      LAST_NOTICE="$now"
+    fi
+    return 0
+  fi
+  # Restarting a wedged runner helps only when the wedge is inside supercronic.
+  # If a child outlived an earlier restart and still holds logs/poll.lock, the
+  # restarts change nothing, and repeating them every five minutes for hours
+  # fills the log with "restarted" while the monitor stays dead. Stop, say what
+  # to look at, and wait for output to return (which is also what clears this).
+  if [ "$STALE_RESTARTS" -ge "$STALE_RESTARTS_MAX" ]; then
+    if [ "$STALLED_NOTICE" -eq 0 ]; then
+      say "STALLED: ${STALE_RESTARTS} restarts made no run; poll.log is ${age}s old — something is likely holding logs/poll.lock. Check: fuser -v logs/poll.lock. Not restarting again until output returns.${STALLED_SAVED}"
+      STALLED_NOTICE=1
+    fi
+    return 0
+  fi
+
+  STALE_RESTARTS=$(( STALE_RESTARTS + 1 ))
+  LAST_RESTART="$now"
+  save_stale_count
+  say "runner is up but has written nothing for ${age}s; restarting it (${STALE_RESTARTS} of ${STALE_RESTARTS_MAX})"
+  if "$SCHEDULE" restart; then
+    say "restarted"
+    return 0
+  fi
+  say "restart failed; will try again in ${RETRY_AFTER_FAILURE}s"
+  return 1
+}
+
+run() {
+  mkdir -p "$DIR/logs" "${PIDFILE%/*}"
+  # One watchdog, whatever started it. The lock is held only long enough to
+  # look and claim: a child inherits open descriptors, and the `sleep` under a
+  # killed watchdog would otherwise keep this lock for minutes and stop the next
+  # watchdog from starting at all. Single instance is the pid file's job.
+  exec 8>>"$LOCK"
+  if ! flock -n 8; then
+    echo "another watchdog is starting up or holds $LOCK; exiting" >&2
+    exit 1
+  fi
+  if running; then
+    echo "already watching as $(cat "$PIDFILE"); exiting" >&2
+    exit 1
+  fi
+  echo $$ > "$PIDFILE"
+  exec 8>&-
+
+  # shellcheck disable=SC2064  # expand the pidfile path now, not at signal time
+  trap "rm -f '$PIDFILE'; say 'stopped'; exit 0" TERM INT
+  # Say something however this process ends. Without it the only trace of a
+  # watchdog that died on its own is bash's bare "Killed" on stderr, and a
+  # supervisor that stops supervising should at least leave a line behind.
+  trap 'say "exiting (status $?)"' EXIT
+
+  init_thresholds
+  load_stale_count
+  say "watching $SCHEDULE (every ${INTERVAL}s, stale after ${STALE_MINUTES}m, a restarted runner gets $(( GRACE_SECONDS / 60 ))m to write)"
+  while :; do
+    # `wait` is how a stop interrupts the sleep promptly, but it also fails when
+    # the sleep is killed by something else, and under `set -e` that failure
+    # ended this process: the watchdog died whenever anything killed its sleep.
+    if check; then
+      sleep "$INTERVAL" & wait $! || true
+    else
+      sleep "$RETRY_AFTER_FAILURE" & wait $! || true
+    fi
+  done
+}
+
+start() {
+  if running; then
+    echo "already watching as $(cat "$PIDFILE")"
+    return 0
+  fi
+  rm -f "$PIDFILE"
+  mkdir -p "$DIR/logs" "${PIDFILE%/*}"
+  # Detached from this shell: the watchdog outlives the command that started it
+  # and its own output goes to a log, not to a terminal nobody is watching.
+  setsid nohup "$DIR/bin/watchdog" run >> "$LOG" 2>&1 < /dev/null &
+  for _ in $(seq 1 20); do
+    if running; then
+      echo "watching for the runner as $(cat "$PIDFILE") — log: $LOG"
+      return 0
+    fi
+    sleep 0.5
+  done
+  echo "failed to start the watchdog; see $LOG" >&2
+  return 1
+}
+
+stop() {
+  if ! running; then
+    rm -f "$PIDFILE"
+    echo "not running"
+    return 0
+  fi
+  local pid pgid
+  pid="$(cat "$PIDFILE")"
+  # A detached watchdog is its own session leader, so its group is its own
+  # children too: the sleep between checks would otherwise outlive a stop.
+  pgid="$(ps -o pgid= -p "$pid" 2>/dev/null | tr -d ' ')"
+  if [ -n "$pgid" ] && [ "$pgid" = "$pid" ]; then
+    kill -TERM -- "-$pid" 2>/dev/null || true
+  else
+    kill "$pid" 2>/dev/null || true
+  fi
+  for _ in $(seq 1 20); do
+    if ! is_watchdog "$pid"; then
+      rm -f "$PIDFILE"
+      echo "stopped $pid (the runner is untouched; 'bin/schedule stop' stops it)"
+      return 0
+    fi
+    sleep 0.5
+  done
+  kill -9 "$pid" 2>/dev/null || true
+  rm -f "$PIDFILE"
+  echo "killed $pid after waiting 10s" >&2
+}
+
+status() {
+  if ! running; then
+    echo "not watching"
+    return 1
+  fi
+  local pid age
+  pid="$(cat "$PIDFILE")"
+  age="$(poll_age)"
+  echo "watching as $pid"
+  if "$SCHEDULE" status >/dev/null 2>&1; then
+    echo "runner running"
+  else
+    echo "runner NOT running (the watchdog starts it within ${INTERVAL}s)"
+  fi
+  if [ "$age" -ge 0 ]; then
+    echo "last poll output $(( age / 60 ))m ago"
+  fi
+}
+
+case "${1:-start}" in
+  start) start ;;
+  stop) stop ;;
+  status) status ;;
+  run) run ;;
+  *) echo "usage: $0 [start|stop|status|run]" >&2; exit 2 ;;
+esac

@@ -17,6 +17,42 @@ All commands below run from this directory.
 unusable, so after a workspace restore that one command is enough to bring the
 runner back. Secrets live in `.env`, which is gitignored.
 
+## Keep it running
+
+    bin/watchdog start      # supervise the runner (start|stop|status|run)
+
+`bin/watchdog start` detaches a loop that checks the runner every minute and
+starts it again if it has died. It also restarts it when supercronic is alive but
+nothing has been written to `logs/poll.log` for 40 minutes, because a runner that
+is up and doing nothing looks the same as one that is working from the outside.
+Restarts are limited to one per five minutes so a broken runner cannot turn into
+a restart loop, and `bin/watchdog stop` leaves the runner alone. The reverse is
+not true: `bin/schedule stop` on its own is undone within a minute, so stop the
+watchdog first when the runner is meant to stay down.
+
+The 40 minutes is a floor, not a constant: the poll interval is read from
+`deploy/crontab` and the threshold is twice that whenever that is longer, so
+slowing the schedule down cannot turn the watchdog into the outage it exists to
+prevent. The measured interval is printed in the `watching` line at startup, and
+a threshold that had to be raised says so on the line before it.
+
+Three fruitless restarts in a row stop the restarts and log one `STALLED` line
+naming `logs/poll.lock`: if a hung child from an earlier run is still holding the
+lock, restarting supercronic cannot release it, and saying so once beats logging
+"restarted" every five minutes while the monitor stays dead. Anything that writes
+to `logs/poll.log` again clears that state and the counting starts over, so the
+line is cleared by the schedule recovering rather than by editing a file. The
+count lives in `~/.local/share/crypto-monitor/stale-restarts`, so restarting the
+watchdog does not hand a wedged lock three fresh attempts; a run written after the
+last counted restart discards it.
+
+This VM has no init: pid 1 is `sleep infinity`, and there is no cron, systemd or
+supervisor to run anything at boot, so nothing here can start itself after a
+reboot. `bin/watchdog start` is therefore the one command to run after the
+machine comes back — it rebuilds `.venv` if needed and brings the schedule up.
+On a machine with systemd, `ExecStart=/path/to/monitor/bin/watchdog run` and
+`Restart=always` is the same thing done properly.
+
 With `HEARTBEAT_URL` set, each run reports to healthchecks.io at its end: the
 plain ping when every read worked, the check's `/fail` URL when a wallet, price
 or lp read came back unavailable — the run prints which ones in `logs/poll.log`.
