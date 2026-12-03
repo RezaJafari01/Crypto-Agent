@@ -96,7 +96,12 @@ def _money(value: float) -> str:
 
 def _cost(value: float) -> str:
     """A fee: never rounded into a false zero just because it is below a cent."""
-    return f"${value:,.4f}" if 0 < value < 0.01 else _money(value)
+    if value <= 0 or value >= 0.01:
+        return _money(value)
+    places = 4
+    while places < 12 and round(value, places) == 0:
+        places += 1
+    return f"${value:,.{places}f}"
 
 
 # Column the pool figures sit under, so they read as part of the position above.
@@ -749,7 +754,7 @@ def cmd_digest(cfg: Config, force_governance: bool = False) -> int:
                 "TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID are not set in monitor/.env"
             )
 
-        body = compose(cfg, store, pending, text, governance=governance, weekly=weekly)
+        body = compose(pending, text, governance=governance, weekly=weekly)
         try:
             notifier.send_text(body)
         except NotifyError as exc:
