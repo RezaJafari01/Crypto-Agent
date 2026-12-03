@@ -8,6 +8,7 @@ cannot behave or cannot be reached.
 from __future__ import annotations
 
 import re
+from datetime import timedelta
 
 import pytest
 
@@ -56,6 +57,87 @@ def delivered(cfg, text):
     notifier.configured = True
     notifier.send_text = sent.append
     return notifier, sent
+
+
+def _insert_alert(store, rule, minutes_ago, delivery):
+    """An alert with a chosen past time: record_alert always stamps now."""
+    when = iso(parse_iso(utc_now()) - timedelta(minutes=minutes_ago))
+    cur = store.conn.execute(
+        "INSERT INTO alerts (time, rule, severity, message, fingerprint, delivered, delivery)"
+        " VALUES (?, ?, 'digest', ?, ?, 0, ?)",
+        (when, rule, f"{rule} happened", rule, delivery),
+    )
+    store.conn.commit()
+    return int(cur.lastrowid)
+
+
+def test_only_recent_failed_sends_are_retried(cfg_with_rates):
+    """`failed` is a lost send; `unsent` never had a channel, and a day-old
+    failure is history rather than news."""
+    with Store(cfg_with_rates.db_path) as store:
+        failed = _insert_alert(store, "failed_recent", 60, "failed")
+        _insert_alert(store, "unsent_recent", 60, "unsent")
+        _insert_alert(store, "failed_old", 25 * 60, "failed")
+        _insert_alert(store, "quiet_recent", 60, "quiet")
+
+    with Store(cfg_with_rates.db_path) as store:
+        rows = store.retry_alerts(cap=None)
+
+    assert [row["rule"] for row in rows] == ["failed_recent"]
+    assert rows[0]["id"] == failed
+
+
+def test_retries_stop_at_five_and_start_with_the_oldest(cfg_with_rates):
+    """A bad hour must not become a wall of old events in one message."""
+    with Store(cfg_with_rates.db_path) as store:
+        for i in range(7):
+            _insert_alert(store, f"r{i}", 600 - i * 10, "failed")
+
+    with Store(cfg_with_rates.db_path) as store:
+        rows = store.retry_alerts()
+
+    assert [row["rule"] for row in rows] == ["r0", "r1", "r2", "r3", "r4"]
+
+
+def test_the_heading_says_when_an_alert_is_a_retry(cfg_with_rates):
+    rows = [
+        {"severity": "digest", "rule": "watchlist_level",
+         "time": "2026-12-03T10:00:00Z", "message": "m"}
+    ]
+    assert "retried" not in compose(rows, "Summary here.")
+    assert "1 retried after a failed send" in compose(rows, "Summary here.", retried=1)
+
+
+def test_the_digest_resends_a_failed_alert_and_marks_it_delivered(
+    cfg_with_rates, monkeypatch
+):
+    """The retry path has to end in the message and in the ledger, not just a list."""
+    from monitor import cli
+
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    sent: list[str] = []
+
+    class FakeNotifier:
+        def __init__(self, cfg, store):
+            self.configured = True
+
+        def send_text(self, text):
+            sent.append(text)
+
+    monkeypatch.setattr(cli, "Notifier", FakeNotifier)
+    with Store(cfg_with_rates.db_path) as store:
+        alert_id = _insert_alert(store, "gas_cost_share", 60, "failed")
+
+    assert cli.cmd_digest(cfg_with_rates) == 0
+
+    assert len(sent) == 1
+    assert "gas_cost_share" in sent[0]
+    assert "1 retried after a failed send" in sent[0]
+    with Store(cfg_with_rates.db_path) as store:
+        row = store.conn.execute(
+            "SELECT * FROM alerts WHERE id=?", (alert_id,)
+        ).fetchone()
+    assert (row["delivered"], row["delivery"]) == (1, "ok")
 
 
 def test_snapshot_with_three_values_mentions_only_those_three(cfg_with_rates, seeded):
@@ -248,9 +330,9 @@ def test_the_model_may_repeat_every_figure_the_template_prints(cfg_with_rates, s
     assert "$400.00" in text and "$0.0039" in text and "3-month" in text
 
 
-def test_the_held_alert_count_is_a_fact_not_a_loose_number(cfg_with_rates, seeded, monkeypatch):
+def test_the_carried_alert_count_is_a_fact_not_a_loose_number(cfg_with_rates, seeded, monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")
-    reply = "2 alerts were held and the portfolio is $611.87."
+    reply = "2 alerts are in this digest and the portfolio is $611.87."
     monkeypatch.setattr("monitor.digest._ask", lambda cfg, payload, correction="": reply)
     rows = [
         {"id": i, "severity": "digest", "rule": "watchlist_level",
@@ -260,11 +342,11 @@ def test_the_held_alert_count_is_a_fact_not_a_loose_number(cfg_with_rates, seede
     facts = collect_facts(cfg_with_rates, seeded)
     text, how, _ = summary(cfg_with_rates, facts, rows, [])
     assert (text, how) == (reply, "ai")
-    # With one held alert, the same "2" has no fact behind it any more.
+    # With one carried alert, the same "2" has no fact behind it any more.
     text, how, note = summary(cfg_with_rates, facts, rows[:1], [])
     assert how == "template"
     assert "invented: 2" in note
-    assert "1 alert(s) were held" in text
+    assert "1 alert(s) are carried in this digest" in text
 
 
 def test_a_fee_below_a_cent_never_prints_as_a_zero():

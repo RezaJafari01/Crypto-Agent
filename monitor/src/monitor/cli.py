@@ -519,6 +519,14 @@ def cmd_status(cfg: Config) -> int:
         pending = store.pending_alerts()
         if pending:
             print(f"held for digest     {len(pending)} (run `monitor digest` to send)")
+        # No cap here: this line is a count of what exists, not of what the next
+        # digest will carry, and a capped count would read as fewer failures.
+        awaiting = store.retry_alerts(cap=None)
+        if awaiting:
+            print(
+                f"awaiting retry      {len(awaiting)} failed send(s) within 24h"
+                " (the next digest carries up to 5)"
+            )
         recent = store.recent_alerts(3)
         if not recent:
             print("last alert         none stored")
@@ -732,7 +740,10 @@ def cmd_digest(cfg: Config, force_governance: bool = False) -> int:
     and proposals only marked seen once they have actually been sent.
     """
     with _open(cfg) as store:
-        pending = store.pending_alerts()
+        # A send that failed is tried again here while it is still news, so the
+        # digest is the retry path as well as the daily summary.
+        retries = store.retry_alerts()
+        pending = retries + store.pending_alerts()
         facts = collect_facts(cfg, store)
         gaps = gaps_from_status(store)
         text, how, note = build_summary(cfg, facts, pending, gaps)
@@ -754,7 +765,9 @@ def cmd_digest(cfg: Config, force_governance: bool = False) -> int:
                 "TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID are not set in monitor/.env"
             )
 
-        body = compose(pending, text, governance=governance, weekly=weekly)
+        body = compose(
+            pending, text, governance=governance, weekly=weekly, retried=len(retries)
+        )
         try:
             notifier.send_text(body)
         except NotifyError as exc:

@@ -7,7 +7,7 @@ and the provider's timestamp, so nothing downstream has to guess.
 from __future__ import annotations
 
 import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -224,6 +224,31 @@ class Store:
                 " ORDER BY id DESC"
             )
         )
+
+    def retry_alerts(
+        self, within_hours: float = 24, cap: int | None = 5
+    ) -> list[sqlite3.Row]:
+        """Failed sends recent enough to still be worth one more attempt.
+
+        `unsent` is absent on purpose: it means no bot token or chat id was
+        configured, so no message was ever expected then and sending one later
+        would be news the reader never asked for. `failed` is the opposite, a
+        send that was tried and did not arrive; one retry while it is still
+        current is the difference between a late alert and a lost one.
+
+        Oldest first, so the rows nearest to falling out of the window are the
+        ones that go, and never more than `cap` in one digest.
+        """
+        cutoff = iso(parse_iso(utc_now()) - timedelta(hours=within_hours))
+        sql = (
+            "SELECT * FROM alerts WHERE delivered=0 AND delivery='failed'"
+            " AND time>=? ORDER BY time ASC, id ASC"
+        )
+        args: list[Any] = [cutoff]
+        if cap is not None:
+            sql += " LIMIT ?"
+            args.append(cap)
+        return list(self.conn.execute(sql, args))
 
     def recent_alerts(self, limit: int = 5) -> list[sqlite3.Row]:
         return list(
