@@ -118,6 +118,23 @@ def test_the_templates_counts_and_labels_are_facts_of_their_own(cfg_with_rates, 
     assert invented_numbers("The 3-month t-bill pays 4.22%.", allowed) == []
 
 
+def test_a_sum_of_rows_read_at_different_times_is_stamped_with_the_oldest(cfg_with_rates, seeded):
+    """A partly stale sum must not wear the newest row's time as if all of it were fresh."""
+    with Store(cfg_with_rates.db_path) as store:
+        store.record_snapshot("lp:1", "value_usd", 300.0, "USD", "2026-11-20T00:00:00Z")
+        store.record_snapshot("lp:2", "value_usd", 100.0, "USD", "2026-12-03T15:40:03Z")
+
+    facts = collect_facts(cfg_with_rates, seeded)
+    total = next(f for f in facts if f.kind == "lp_total")
+    count = next(f for f in facts if f.kind == "lp_count")
+    assert (total.text, total.time) == ("$400.00", "2026-11-20T00:00:00Z")
+    assert count.time == "2026-11-20T00:00:00Z"
+
+    text = templated_summary(cfg_with_rates, facts, gaps=[])
+    assert "read between 2026-11-20T00:00:00Z and 2026-12-03T15:40:03Z" in text
+    assert invented_numbers(text, allowed_numbers(facts)) == []
+
+
 def test_the_model_may_repeat_every_figure_the_template_prints(cfg_with_rates, seeded, monkeypatch):
     """The assurance behind the guardrail: the template is all facts, so echoing it passes."""
     with Store(cfg_with_rates.db_path) as store:

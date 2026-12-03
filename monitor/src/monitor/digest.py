@@ -105,7 +105,10 @@ def collect_facts(cfg: Config, store: Store) -> list[Fact]:
         # The digest's own count, sum and largest are facts too: each one is
         # computed from the rows above, so the template prints no figure that
         # has no fact behind it.
-        read_at = max(f.time for f in positions)
+        # The rows need not have been read at the same time, so the sum is only
+        # as fresh as its oldest part: the count and the total carry that time,
+        # not the newest one, which would present a partly stale sum as fresh.
+        read_at = min(f.time for f in positions)
         count = len(positions)
         combined = sum(f.value for f in positions)
         largest = max(positions, key=lambda f: f.value)
@@ -169,9 +172,12 @@ def templated_summary(cfg: Config, facts: list[Fact], gaps: list[str]) -> str:
                 f"One lp position is worth {combined.text}, read {combined.time}."
             )
         else:
+            times = [f.time for f in facts if f.kind == "position"]
+            span = (f"read {combined.time}" if min(times) == max(times)
+                    else f"read between {min(times)} and {max(times)}")
             sentences.append(
-                f"{count.text} lp positions hold {combined.text} in total, the largest"
-                f" at {largest.text} ({largest.time})."
+                f"{count.text} lp positions hold {combined.text} in total ({span}),"
+                f" the largest at {largest.text} ({largest.time})."
             )
 
     yields = [f for f in facts if f.kind == "yield"]
