@@ -149,6 +149,28 @@ def test_a_single_position_reads_as_one_position_with_its_own_time(cfg_with_rate
     assert invented_numbers(text, allowed_numbers(facts)) == []
 
 
+def test_a_gap_in_sampling_is_stated_not_hidden(cfg_with_rates):
+    """Stored rows outlive the sampler: two intervals of silence is said out loud."""
+    from datetime import timedelta
+
+    when = iso(parse_iso(utc_now()) - timedelta(hours=7, minutes=49))
+    with Store(cfg_with_rates.db_path) as store:
+        store.record_snapshot("portfolio", "total_value_usd", 615.36, "USD", when)
+        facts = collect_facts(cfg_with_rates, store)
+        text = templated_summary(cfg_with_rates, facts, gaps=[])
+
+    assert f"The monitor has been silent: nothing has been read since {when}" in text
+    assert "7.8h ago" in text
+    assert invented_numbers(text, allowed_numbers(facts)) == []
+
+
+def test_a_healthy_monitor_says_nothing_about_silence(cfg_with_rates, seeded):
+    """Silence only earns a sentence when it is a gap, not on every digest."""
+    facts = collect_facts(cfg_with_rates, seeded)
+    assert [f for f in facts if f.kind == "stalled"] == []
+    assert "silent" not in templated_summary(cfg_with_rates, facts, gaps=[])
+
+
 def test_a_configured_position_with_no_value_is_named_not_dropped(cfg_with_rates, seeded):
     """A position that was never priced is not a zero and not a smaller count."""
     cfg_with_rates.venues = [
