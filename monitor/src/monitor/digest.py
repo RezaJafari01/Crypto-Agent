@@ -252,7 +252,7 @@ def templated_summary(cfg: Config, facts: list[Fact], gaps: list[str]) -> str:
 
     held = _fact("pending", facts)
     if held is not None:
-        sentences.append(f"{held.text} alert(s) were held for this digest and appear below.")
+        sentences.append(f"{held.text} alert(s) are carried in this digest and appear below.")
 
     if gaps:
         sentences.append(f"Unavailable this run: {', '.join(gaps)}.")
@@ -336,7 +336,7 @@ def _redact(text: str, key: str) -> str:
 def _system_prompt(cfg: Config) -> str:
     return (
         "You write a short daily summary of a read-only crypto monitor for its owner. "
-        "You are given a JSON snapshot of stored readings, the alerts held for this digest, "
+        "You are given a JSON snapshot of stored readings, the alerts carried in this digest, "
         "and the sources that were unavailable.\n"
         "Rules, all strict:\n"
         f"- {4}-{MAX_SENTENCES} sentences of plain text, no headings, no bullets, no emoji.\n"
@@ -387,7 +387,7 @@ def _pending_fact(pending: list) -> Fact | None:
     if not pending:
         return None
     count = len(pending)
-    return Fact("pending", "alerts held for this digest", str(count), float(count), "COUNT", utc_now())
+    return Fact("pending", "alerts carried in this digest", str(count), float(count), "COUNT", utc_now())
 
 
 def _payload_fact(f: Fact) -> dict:
@@ -532,6 +532,7 @@ def compose(
     summary_text: str,
     governance: str = "",
     weekly: str = "",
+    retried: int = 0,
     limit: int = 3800,
 ) -> str:
     """The whole message, newest alerts first, cut to fit one Telegram message."""
@@ -542,7 +543,14 @@ def compose(
         parts.append(governance)
 
     if pending:
-        head = f"Held alerts — {len(pending)} since the last digest"
+        # A retried alert was not held, it was attempted and lost, so the
+        # heading says which of the two it is carrying.
+        head = (
+            f"Alerts since the last digest — {len(pending)}"
+            f" ({retried} retried after a failed send)"
+            if retried
+            else f"Held alerts — {len(pending)} since the last digest"
+        )
         blocks: list[str] = []
         used = sum(len(part) for part in parts) + len(head)
         for row in pending:
