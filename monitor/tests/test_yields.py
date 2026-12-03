@@ -1,0 +1,181 @@
+"""The four yield rules: a venue's own drop, a suspicious stablecoin rate, a
+benchmark beating a held venue, and a stablecoin venue paying under the bill.
+
+Every series here is written by the test; nothing reads the network.
+"""
+
+from __future__ import annotations
+
+from datetime import timedelta
+
+from monitor.config import YieldVenue
+from monitor.fetch.yields import YieldRead
+from monitor.rules import (
+    RULE_BELOW_TBILL,
+    RULE_BETTER_VENUE,
+    RULE_YIELD_DROP,
+    RULE_YIELD_SUSPICIOUS,
+    yield_events,
+)
+from monitor.store import iso, parse_iso, utc_now
+
+
+def days_ago(days: int) -> str:
+    return iso(parse_iso(utc_now()) - timedelta(days=days))
+
+
+def record_series(store, name: str, values: list[float]) -> None:
+    """One read a day, oldest first, the last one landing today."""
+    for index, value in enumerate(values):
+        store.record_snapshot(
+            f"yields:{name}", "apy", value, "RATIO", days_ago(len(values) - 1 - index)
+        )
+
+
+def record_bill(store, values: list[float]) -> None:
+    for index, value in enumerate(values):
+        stamp = days_ago(len(values) - 1 - index)[:10]
+        store.record_snapshot("fred:DTB3", "tbill_3m", value, "RATIO", f"{stamp}T00:00:00Z")
+
+
+def venue(name: str, stable: bool = False, held: bool = False) -> YieldVenue:
+    return YieldVenue(name=name, pool_id="test-pool", stable=stable, held=held)
+
+
+def read(name: str, apy: float, stable: bool = False, held: bool = False) -> YieldRead:
+    return YieldRead(
+        name=name,
+        apy=apy,
+        tvl_usd=1_000_000,
+        observed_at=days_ago(0),
+        stable=stable,
+        held=held,
+    )
+
+
+def events_for(cfg, store, reads, tbill=None) -> dict[str, list]:
+    events, _ = yield_events(cfg, store, {r.name: r for r in reads}, tbill)
+    by_rule: dict[str, list] = {}
+    for event in events:
+        by_rule.setdefault(event.rule, []).append(event)
+    return by_rule
+
+
+# ------------------------------------------------------------ own-average drop
+def test_rate_below_its_own_month_speaks(cfg, store):
+    cfg.yield_venues = [venue("aave_v3_usdc", stable=True, held=True)]
+    record_series(store, "aave_v3_usdc", [0.05] * 29 + [0.03])
+
+    fired = events_for(cfg, store, [read("aave_v3_usdc", 0.03, stable=True, held=True)])
+    assert [e.severity for e in fired[RULE_YIELD_DROP]] == ["digest"]
+    assert "30-day average" in fired[RULE_YIELD_DROP][0].message
+
+
+def test_rate_inside_a_point_of_its_month_is_silent(cfg, store):
+    cfg.yield_venues = [venue("aave_v3_usdc", stable=True, held=True)]
+    record_series(store, "aave_v3_usdc", [0.05] * 29 + [0.045])
+
+    fired = events_for(cfg, store, [read("aave_v3_usdc", 0.045, stable=True, held=True)])
+    assert RULE_YIELD_DROP not in fired
+
+
+def test_benchmark_drop_is_not_an_alert(cfg, store):
+    cfg.yield_venues = [venue("aave_v3_usdc", stable=True)]
+    record_series(store, "aave_v3_usdc", [0.05] * 29 + [0.03])
+
+    events, armed = yield_events(
+        cfg, store, {"aave_v3_usdc": read("aave_v3_usdc", 0.03, stable=True)}, None
+    )
+    assert [e for e in events if e.rule == RULE_YIELD_DROP] == []
+    assert "marked as held" in next(a for a in armed if a.rule == RULE_YIELD_DROP).reason
+
+
+def test_drop_needs_twenty_days_of_history(cfg, store):
+    cfg.yield_venues = [venue("susds", stable=True, held=True)]
+    record_series(store, "susds", [0.05] * 3 + [0.01])
+
+    events, armed = yield_events(
+        cfg, store, {"susds": read("susds", 0.01, stable=True, held=True)}, None
+    )
+    assert [e for e in events if e.rule == RULE_YIELD_DROP] == []
+    state = next(a for a in armed if a.rule == RULE_YIELD_DROP)
+    assert not state.armed and "needs 20" in state.reason
+
+
+# --------------------------------------------------------- suspicious stablecoin
+def test_high_stablecoin_rate_is_a_risk_signal(cfg, store):
+    cfg.yield_venues = [venue("susds", stable=True)]
+    fired = events_for(cfg, store, [read("susds", 0.20, stable=True)])
+    assert [e.severity for e in fired[RULE_YIELD_SUSPICIOUS]] == ["digest"]
+    assert "risk" in fired[RULE_YIELD_SUSPICIOUS][0].message
+
+
+def test_high_rate_on_a_volatile_asset_is_not_flagged(cfg, store):
+    cfg.yield_venues = [venue("steth")]
+    fired = events_for(cfg, store, [read("steth", 0.20)])
+    assert RULE_YIELD_SUSPICIOUS not in fired
+
+
+# ------------------------------------------------------------- better benchmark
+def test_benchmark_ahead_for_seven_days_speaks(cfg, store):
+    cfg.yield_venues = [
+        venue("susds", stable=True, held=True),
+        venue("aave_v3_usdc", stable=True),
+    ]
+    record_series(store, "susds", [0.04] * 9)
+    record_series(store, "aave_v3_usdc", [0.06] * 9)
+
+    fired = events_for(
+        cfg,
+        store,
+        [read("susds", 0.04, stable=True, held=True), read("aave_v3_usdc", 0.06, stable=True)],
+    )
+    assert [e.severity for e in fired[RULE_BETTER_VENUE]] == ["digest"]
+    assert "7 days running" in fired[RULE_BETTER_VENUE][0].message
+
+
+def test_gap_that_opens_on_one_day_does_not_speak(cfg, store):
+    cfg.yield_venues = [venue("susds", stable=True, held=True), venue("aave_v3_usdc", stable=True)]
+    record_series(store, "susds", [0.04] * 9)
+    record_series(store, "aave_v3_usdc", [0.04] * 8 + [0.06])
+
+    fired = events_for(
+        cfg,
+        store,
+        [read("susds", 0.04, stable=True, held=True), read("aave_v3_usdc", 0.06, stable=True)],
+    )
+    assert RULE_BETTER_VENUE not in fired
+
+
+# ------------------------------------------------------------------ below bill
+def test_stablecoin_venue_under_the_bill_for_two_weeks_speaks(cfg, store):
+    cfg.yield_venues = [venue("susds", stable=True, held=True)]
+    record_series(store, "susds", [0.02] * 16)
+    record_bill(store, [0.04] * 16)
+
+    fired = events_for(
+        cfg, store, [read("susds", 0.02, stable=True, held=True)], tbill=(0.04, days_ago(0))
+    )
+    assert [e.severity for e in fired[RULE_BELOW_TBILL]] == ["digest"]
+    assert "3-month bill" in fired[RULE_BELOW_TBILL][0].message
+
+
+def test_one_day_above_the_bill_resets_the_run(cfg, store):
+    cfg.yield_venues = [venue("susds", stable=True, held=True)]
+    record_series(store, "susds", [0.02] * 15 + [0.05])
+    record_bill(store, [0.04] * 16)
+
+    fired = events_for(
+        cfg, store, [read("susds", 0.05, stable=True, held=True)], tbill=(0.04, days_ago(0))
+    )
+    assert RULE_BELOW_TBILL not in fired
+
+
+# --------------------------------------------------------------------- no data
+def test_no_venue_configured_disarms_all_four(cfg, store):
+    events, armed = yield_events(cfg, store, {}, None)
+    assert events == []
+    assert {a.rule for a in armed} == {
+        RULE_YIELD_DROP, RULE_YIELD_SUSPICIOUS, RULE_BETTER_VENUE, RULE_BELOW_TBILL
+    }
+    assert all(not a.armed and "no yield venue" in a.reason for a in armed)

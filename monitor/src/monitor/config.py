@@ -58,6 +58,24 @@ class Thresholds:
     lp_apr_drop_fraction: float = 0.5  # collapse: fee apr at most half its 7-day median
     lp_apr_drop_points: float = 0.005  # ...and at least 0.5 points (0.5%) below it
     lp_apr_hold_reads: int = 4         # consecutive poll reads before it speaks
+    tvl_drop_24h: float = 0.25         # pool tvl down this much in 24h is critical
+    oracle_deviation: float = 0.02     # pool price this far from spot is critical
+    yield_drop_points: float = 0.01    # apy 1 point below its 30-day average
+    better_venue_points: float = 0.015 # an alternative 1.5 points better, 7 days running
+    yield_suspicious_apy: float = 0.15 # 15% on a stablecoin is a risk signal
+    tbill_days: int = 14               # days below the bill before it speaks
+
+
+@dataclass
+class YieldVenue:
+    """One rate to follow. `held` separates a venue the money is in from a benchmark."""
+
+    name: str
+    pool_id: str
+    chain: str = ""
+    asset: str = ""
+    stable: bool = False
+    held: bool = False
 
 
 @dataclass
@@ -79,6 +97,8 @@ class Config:
     schedule: Schedule
     price_source: dict[str, Any]
     watchlist: list[dict[str, Any]] = field(default_factory=list)
+    yield_venues: list[YieldVenue] = field(default_factory=list)
+    tbill_url: str = "https://fred.stlouisfed.org/graph/fredgraph.csv?id=DTB3"
     db_path: Path = DEFAULT_DB_PATH
 
     @property
@@ -195,6 +215,12 @@ def load_config(path: str | os.PathLike | None = None) -> Config:
         lp_apr_drop_fraction=float(th.get("lp_apr_drop_fraction", 0.5)),
         lp_apr_drop_points=float(th.get("lp_apr_drop_points", 0.005)),
         lp_apr_hold_reads=int(th.get("lp_apr_hold_reads", 4)),
+        tvl_drop_24h=float(th.get("tvl_drop_24h", 0.25)),
+        oracle_deviation=float(th.get("oracle_deviation", 0.02)),
+        yield_drop_points=float(th.get("yield_drop_points", 0.01)),
+        better_venue_points=float(th.get("better_venue_points", 0.015)),
+        yield_suspicious_apy=float(th.get("yield_suspicious_apy", 0.15)),
+        tbill_days=int(th.get("tbill_days", 14)),
     )
     if thresholds.lp_range_margin_ticks < 0:
         raise ConfigError("thresholds.lp_range_margin_ticks must not be negative")
@@ -206,6 +232,15 @@ def load_config(path: str | os.PathLike | None = None) -> Config:
         raise ConfigError("thresholds.lp_apr_hold_reads must be at least 1")
     if thresholds.peg_critical <= thresholds.peg_warn:
         raise ConfigError("thresholds.peg_critical must be greater than thresholds.peg_warn")
+    if not 0 < thresholds.tvl_drop_24h < 1:
+        raise ConfigError("thresholds.tvl_drop_24h must be between 0 and 1")
+    if not 0 < thresholds.oracle_deviation < 1:
+        raise ConfigError("thresholds.oracle_deviation must be between 0 and 1")
+    for key in ("yield_drop_points", "better_venue_points", "yield_suspicious_apy"):
+        if not 0 < getattr(thresholds, key) < 1:
+            raise ConfigError(f"thresholds.{key} must be between 0 and 1")
+    if thresholds.tbill_days < 1:
+        raise ConfigError("thresholds.tbill_days must be at least 1")
 
     # Schedule -----------------------------------------------------------
     sc = _require(raw, "schedule", "config")
@@ -233,6 +268,61 @@ def load_config(path: str | os.PathLike | None = None) -> Config:
             venue["token_id"] = token_id
         venues.append(venue)
 
+    # Watchlist ----------------------------------------------------------
+    # Levels are user-set, so a typo is a hard error rather than a rule that
+    # silently watches a symbol the program cannot price.
+    known = {t.symbol for t in tokens}
+    watchlist: list[dict[str, Any]] = []
+    for i, entry in enumerate(raw.get("watchlist") or []):
+        where = f"watchlist[{i}]"
+        if not isinstance(entry, dict):
+            raise ConfigError(f"{where} must be a mapping")
+        symbol = str(_require(entry, "symbol", where)).upper()
+        if symbol not in known:
+            raise ConfigError(f"{where}.symbol '{symbol}' is not in tokens")
+        levels: dict[str, float] = {}
+        for key in ("above", "below"):
+            if entry.get(key) is None:
+                continue
+            try:
+                value = float(entry[key])
+            except (TypeError, ValueError):
+                raise ConfigError(f"{where}.{key} is not a number: {entry[key]!r}") from None
+            if value <= 0:
+                raise ConfigError(f"{where}.{key} must be a positive price")
+            levels[key] = value
+        if not levels:
+            raise ConfigError(f"{where} needs 'above' or 'below'")
+        if "above" in levels and "below" in levels and levels["below"] >= levels["above"]:
+            raise ConfigError(f"{where}.below must be lower than {where}.above")
+        watchlist.append({"symbol": symbol, **levels})
+
+    # Yields -------------------------------------------------------------
+    # Each venue names its DefiLlama pool outright: a project/chain/asset lookup
+    # matches several pools (aave-v3 alone lists three Ethereum USDC markets),
+    # and picking one of them for the user would be a guess.
+    yield_raw = raw.get("yields") or {}
+    if not isinstance(yield_raw, dict):
+        raise ConfigError("yields must be a mapping")
+    yield_venues: list[YieldVenue] = []
+    for i, entry in enumerate(yield_raw.get("venues") or []):
+        where = f"yields.venues[{i}]"
+        if not isinstance(entry, dict):
+            raise ConfigError(f"{where} must be a mapping")
+        name = str(_require(entry, "name", where))
+        if any(v.name == name for v in yield_venues):
+            raise ConfigError(f"{where}.name '{name}' is used twice")
+        yield_venues.append(
+            YieldVenue(
+                name=name,
+                pool_id=str(_require(entry, "pool_id", where)),
+                chain=str(entry.get("chain") or ""),
+                asset=str(entry.get("asset") or "").upper(),
+                stable=bool(entry.get("stable", False)),
+                held=bool(entry.get("held", False)),
+            )
+        )
+
     price_source = dict(_require(raw, "price_source", "config"))
     for key in ("name", "url", "timeout_seconds", "retries"):
         _require(price_source, key, "price_source")
@@ -249,6 +339,8 @@ def load_config(path: str | os.PathLike | None = None) -> Config:
         thresholds=thresholds,
         schedule=schedule,
         price_source=price_source,
-        watchlist=list(raw.get("watchlist") or []),
+        watchlist=watchlist,
+        yield_venues=yield_venues,
+        tbill_url=str(yield_raw.get("tbill_url") or Config.tbill_url),
         db_path=db_path,
     )

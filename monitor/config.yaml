@@ -56,8 +56,35 @@ thresholds:
   lp_apr_drop_fraction: 0.5       # at most half of the 7-day median fee apr
   lp_apr_drop_points: 0.005       # and at least 0.5 percentage points below it
   lp_apr_hold_reads: 4            # consecutive poll reads before it speaks
+  # Protocol health, for pools holding a position. tvl is this run's figure
+  # against the pool's own 24h-ago read; the price check is the pool's on-chain
+  # price (its tick) against the market spot quote.
+  tvl_drop_24h: 0.25              # critical: tvl down 25% in 24h
+  oracle_deviation: 0.02          # critical: pool price 2% away from spot
+  # Yield rules, all digest tier, all written as fractions: 0.01 = 1 point.
+  yield_drop_points: 0.01         # apy 1 point below its own 30-day average
+  better_venue_points: 0.015      # an alternative 1.5 points better, 7 days running
+  yield_suspicious_apy: 0.15      # 15% on a stablecoin is a risk signal
+  tbill_days: 14                  # days below the 3-month bill before it speaks
   max_alerts_per_hour: 10
   cooldown_minutes: 60
 
+# Digest-tier alerts. A level speaks once when the price moves through it,
+# not while it stays on one side.
 watchlist:
   - {symbol: BTC, above: 120000, below: 85000}
+
+# Rates worth following. pool_id is DefiLlama's own pool id
+# (yields.llama.fi/chart/<pool_id>): a name lookup matches several pools per
+# venue, so the id is written down rather than guessed.
+# held: false is a benchmark with no money in it. Set held: true on a venue you
+# actually hold and the better-venue and T-bill rules start comparing.
+yields:
+  tbill_url: https://fred.stlouisfed.org/graph/fredgraph.csv?id=DTB3
+  venues:
+    - {name: aave_v3_usdc, chain: base, asset: USDC, stable: true, held: false, pool_id: "7e0661bf-8cf3-45e6-9424-31916d4c7b84"}
+    # sUSDS itself has no DefiLlama chart history (the pool answers with an empty
+    # series), so the savings-rate benchmark is Spark's savings USDC, which does.
+    - {name: spark_savings_usdc, chain: ethereum, asset: USDC, stable: true, held: false, pool_id: "c5c74dd1-995c-4445-9d84-3e710bad7d52"}
+    - {name: steth, chain: ethereum, asset: ETH, held: false, pool_id: "747c1d2a-c668-4682-b9f9-296708a3dd90"}
+    - {name: reth, chain: ethereum, asset: ETH, held: false, pool_id: "d4b3c522-6127-4b89-bedf-83641cdcd2eb"}
