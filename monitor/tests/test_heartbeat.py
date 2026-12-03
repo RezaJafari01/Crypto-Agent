@@ -17,6 +17,7 @@ import pytest
 import requests
 
 from monitor import cli, heartbeat
+from monitor.fetch.gas import GasRead
 from monitor.fetch.prices import Quote
 
 PING_URL = "https://hc-ping.com/00000000-0000-0000-0000-000000000000"
@@ -113,6 +114,7 @@ def test_a_successful_run_pings_after_its_work(monkeypatch, capsys, cfg):
     monkeypatch.setattr(cli, "fetch_prices", lambda _cfg: ([], []))
     monkeypatch.setattr(cli, "fetch_balances", lambda _cfg: {})
     monkeypatch.setattr(cli, "fetch_positions", lambda _cfg: ([], []))
+    _quiet_gas(monkeypatch)
 
     assert cli.cmd_once(cfg) == 0
     assert pings == [PING_URL]
@@ -138,9 +140,21 @@ def _raising(exc: Exception):
     return boom
 
 
+def _quiet_gas(monkeypatch):
+    """The gas line is not what these tests exercise: it answers, and says nothing."""
+    monkeypatch.setattr(
+        cli,
+        "gas_read",
+        lambda *args, **kwargs: GasRead(
+            "bsc", 0.05, 150_000, 100.0, 600.0, "2026-12-03T00:00:00Z"
+        ),
+    )
+
+
 def _quiet_fetches(monkeypatch):
     """The reads a test is not exercising: both succeed, and there is no lp venue."""
     monkeypatch.setattr(cli, "fetch_prices", lambda _cfg: ([], []))
+    _quiet_gas(monkeypatch)
     monkeypatch.setattr(cli, "fetch_balances", lambda _cfg: {})
     monkeypatch.setattr(cli, "fetch_positions", lambda _cfg: ([], []))
 

@@ -11,8 +11,19 @@ from pathlib import Path
 
 from . import __version__, heartbeat
 from .config import MONITOR_DIR, SECRET_KEY_RE, Config, ConfigError, load_config
+from .digest import (
+    collect_facts,
+    compose,
+    gaps_from_status,
+    governance_section,
+    summary as build_summary,
+    weekly_review,
+)
 from .fetch.balances import BalanceFetchError, fetch_balances
 from .fetch.lp import LPFetchError, Position, apply_prices, fetch_positions
+from .fetch.gas import SOURCE as GAS_SOURCE, GasFetchError, fetch_gas_price, gas_read
+from .fetch.gas import settings as gas_settings
+from .fetch.governance import mark_seen, new_proposals
 from .fetch.poolstats import SOURCE as POOL_SOURCE
 from .fetch.poolstats import PoolStats, PoolStatsError, fetch_pool_stats
 from .fetch.prices import PriceFetchError, fetch_prices
@@ -36,6 +47,7 @@ from .rules import (
     compact_usd,
     daily_series,
     evaluate,
+    gas_status,
     pool_price_status,
     portfolio_baseline,
     tvl_status,
@@ -80,6 +92,11 @@ def _price_rows(store: Store) -> list:
 
 def _money(value: float) -> str:
     return f"${value:,.2f}"
+
+
+def _cost(value: float) -> str:
+    """A fee: never rounded into a false zero just because it is below a cent."""
+    return f"${value:,.4f}" if 0 < value < 0.01 else _money(value)
 
 
 # Column the pool figures sit under, so they read as part of the position above.
@@ -128,6 +145,36 @@ def cmd_once(cfg: Config) -> int:
         if missing:
             print(f"            no price returned for: {', '.join(sorted(missing))}")
             gaps.append("prices")
+
+        # -- gas ------------------------------------------------------------
+        # The market-context line from the spec: what one transaction costs on the
+        # chain the positions live on. Priced from this run's own gas-token quote,
+        # so a missing quote leaves the cost unknown rather than assumed.
+        gas = None
+        try:
+            gwei = fetch_gas_price(cfg)
+            by_symbol = {q.symbol: q for q in quotes}
+            token = by_symbol.get("BNB") or by_symbol.get("WBNB")
+            gas = gas_read(
+                cfg,
+                gwei,
+                utc_now(),
+                token.price if token else None,
+                token_symbol=token.symbol if token else "BNB",
+                price_source=token.source if token else "defillama",
+            )
+            store.mark_success(GAS_SOURCE)
+            store.record_snapshot(GAS_SOURCE, "gwei", gas.gwei, "GWEI", gas.observed_at)
+            store.record_snapshot(GAS_SOURCE, "cost_usd", gas.cost_usd, "USD", gas.observed_at)
+            print(
+                f"gas         {gas.gwei:,.4f} gwei, one {gas.gas_units:,}-gas transaction"
+                f" ≈ {_cost(gas.cost_usd)} ({gas.share * 100:,.3f}% of"
+                f" {_money(gas.amount_usd)})"
+            )
+        except GasFetchError as exc:
+            failures = store.mark_failure(GAS_SOURCE, str(exc))
+            print(f"gas         unavailable as of {utc_now()} ({exc}) [{failures} in a row]")
+            gaps.append("gas")
 
         # -- wallet balances ------------------------------------------------
         wallet_source = f"wallet:{cfg.wallet.label}"
@@ -223,7 +270,7 @@ def cmd_once(cfg: Config) -> int:
                 print(f"t-bill      {rate * 100:,.2f}%  ({bill_stamp})")
 
         events, armed = evaluate(
-            cfg, store, quotes, portfolio, positions, pool_stats, yield_reads, tbill
+            cfg, store, quotes, portfolio, positions, pool_stats, yield_reads, tbill, gas
         )
 
         notifier = Notifier(cfg, store)
@@ -451,6 +498,9 @@ def cmd_status(cfg: Config) -> int:
         _print_yields(cfg, store)
 
         print()
+        _print_gas(cfg, store)
+
+        print()
         print("rules")
         armed = _armed_report(cfg, store, bool(prices))
         for state in armed:
@@ -586,6 +636,7 @@ def _armed_report(cfg: Config, store: Store, prices_ok: bool):
     report.append(tvl_status(cfg, store))
     report.append(pool_price_status(cfg, store))
     report.append(watchlist_status(cfg, store))
+    report.append(gas_status(store))
     _, rate_states = yield_events(
         cfg, store, stored_reads(cfg, store), stored_tbill(store)
     )
@@ -632,6 +683,22 @@ def _print_yields(cfg: Config, store: Store) -> None:
         print(f"  {'t-bill':<18}{tbill[0] * 100:>6,.2f}%  FRED DTB3, {tbill[1]}")
 
 
+def _print_gas(cfg: Config, store: Store) -> None:
+    """One transaction's cost on the chain the positions live on, or when it was last read."""
+    chain, units, amount = gas_settings(cfg)
+    gwei = store.latest_snapshot("gwei", source=GAS_SOURCE)
+    cost = store.latest_snapshot("cost_usd", source=GAS_SOURCE)
+    print(f"gas ({chain}, one {units:,}-gas transaction)")
+    if gwei is None or cost is None:
+        print(f"  unavailable as of {utc_now()} — no gas price has been stored yet")
+        return
+    share = float(cost["value"]) / amount if amount else 0.0
+    print(
+        f"  {float(gwei['value']):,.4f} gwei · {_cost(float(cost['value']))}"
+        f" per transaction · {share * 100:,.3f}% of {_money(amount)} · {cost['time']}"
+    )
+
+
 def _env(name: str) -> str:
     import os
 
@@ -639,46 +706,67 @@ def _env(name: str) -> str:
 
 
 # -------------------------------------------------------------- digest
-def cmd_digest(cfg: Config) -> int:
-    """Send the alerts that were held: quiet hours and the hourly cap."""
+def _weekly_day(cfg: Config) -> bool:
+    """Whether today is the digest's weekly day, in the schedule's own timezone."""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+    try:
+        tz = ZoneInfo(cfg.schedule.digest_timezone)
+    except (ZoneInfoNotFoundError, ValueError):
+        tz = ZoneInfo("UTC")
+    return datetime.now(tz).isoweekday() == cfg.digest.weekly_day
+
+
+def cmd_digest(cfg: Config, force_governance: bool = False) -> int:
+    """Send the daily summary: stored numbers, held alerts, and the weekly sections.
+
+    The summary comes from the model when one is reachable and from the template
+    when it is not, so a missing key or a dead endpoint costs the prose, not the
+    digest. Held alerts are marked delivered only after the message is accepted,
+    and proposals only marked seen once they have actually been sent.
+    """
     with _open(cfg) as store:
         pending = store.pending_alerts()
-        if not pending:
-            print("digest          nothing held since the last digest")
+        facts = collect_facts(cfg, store)
+        gaps = gaps_from_status(store)
+        text, how, note = build_summary(cfg, facts, pending, gaps)
+
+        weekly_on = _weekly_day(cfg) or force_governance
+        weekly = weekly_review(cfg, store) if weekly_on else ""
+        proposals, issues = ([], [])
+        if weekly_on and cfg.governance_spaces:
+            proposals, issues = new_proposals(cfg, store)
+        governance = governance_section(proposals, issues, 7) if weekly_on else ""
+
+        if not pending and not facts and not governance:
+            print("digest          nothing stored to summarise yet")
             return 0
 
         notifier = Notifier(cfg, store)
         if not notifier.configured:
             return _fail(
-                f"{len(pending)} alert(s) held, but TELEGRAM_BOT_TOKEN and "
-                "TELEGRAM_CHAT_ID are not set in monitor/.env"
+                "TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID are not set in monitor/.env"
             )
 
+        body = compose(cfg, store, pending, text, governance=governance, weekly=weekly)
         try:
-            notifier.send_text(_digest_text(pending))
+            notifier.send_text(body)
         except NotifyError as exc:
             return _fail(str(exc))
 
         for row in pending:
             store.set_delivery(int(row["id"]), True, "ok")
             store.mark_rule_fired(row["rule"])
-        print(f"digest          {len(pending)} held alert(s) delivered at {utc_now()}")
+        if proposals:
+            mark_seen(store, proposals)
+
+        why = f"{how}" + (f", {note}" if note else "")
+        print(
+            f"digest          sent at {utc_now()}: {len(pending)} held alert(s),"
+            f" {len(proposals)} new proposal(s), {len(body)} chars ({why})"
+        )
         return 0
-
-
-def _digest_text(rows: list, limit: int = 3500) -> str:
-    head = f"Held alerts — {len(rows)} since the last digest"
-    blocks: list[str] = []
-    used = len(head)
-    for row in rows:                     # newest first, so a cut drops the oldest
-        block = f"[{row['severity']}] {row['rule']} — {row['time']}\n{row['message']}"
-        if used + len(block) > limit:
-            break
-        blocks.append(block)
-        used += len(block)
-    omitted = len(rows) - len(blocks)
-    tail = f"({omitted} older held alert(s) not shown)" if omitted else ""
-    return "\n\n".join([head, *blocks, tail] if tail else [head, *blocks])
 
 
 # ------------------------------------------------------------- backfill
@@ -735,6 +823,13 @@ def cmd_check_keys(cfg: Config) -> int:
          f"TELEGRAM_CHAT_ID {'set' if chat else 'MISSING'}")
 
     line("exchange keys", None, "none configured — phase 1 reads public endpoints only")
+
+    model_key = _env("OPENAI_API_KEY")
+    line(
+        "digest key",
+        None,
+        f"OPENAI_API_KEY {'set' if model_key else 'not set — the templated digest is used'}",
+    )
 
     source = cfg.path.read_text(encoding="utf-8")
     leaked = _secret_patterns(source)
@@ -796,7 +891,14 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("once", help="fetch, evaluate, alert if needed, store a snapshot")
     sub.add_parser("status", help="last success per source, current values, rules armed")
-    sub.add_parser("digest", help="send the alerts held by quiet hours or the hourly cap")
+    digest_parser = sub.add_parser(
+        "digest", help="send the daily summary, held alerts and the weekly sections"
+    )
+    digest_parser.add_argument(
+        "--governance",
+        action="store_true",
+        help="include the weekly review and governance even when today is not the weekly day",
+    )
     backfill_parser = sub.add_parser(
         "backfill", help="load rate history so averages and trends work now"
     )
@@ -832,7 +934,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "status":
         return cmd_status(cfg)
     if args.command == "digest":
-        return cmd_digest(cfg)
+        return cmd_digest(cfg, force_governance=args.governance)
     if args.command == "backfill":
         return cmd_backfill(cfg, args.days)
     if args.command == "test-alert":

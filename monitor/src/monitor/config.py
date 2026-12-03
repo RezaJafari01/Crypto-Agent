@@ -64,6 +64,25 @@ class Thresholds:
     better_venue_points: float = 0.015 # an alternative 1.5 points better, 7 days running
     yield_suspicious_apy: float = 0.15 # 15% on a stablecoin is a risk signal
     tbill_days: int = 14               # days below the bill before it speaks
+    gas_cost_share: float = 0.005      # one transaction costing this share of the amount
+
+
+@dataclass
+class GovernanceSpace:
+    """One governance forum to read, and the name to show for it."""
+
+    name: str
+    space: str
+
+
+@dataclass
+class DigestSettings:
+    """How the digest is written: a model if one is reachable, a template if not."""
+
+    model: str = "gpt-4o-mini"
+    api_url: str = "https://api.openai.com/v1/chat/completions"
+    timeout_seconds: float = 45.0
+    weekly_day: int = 1                # ISO weekday the weekly review and proposals go out
 
 
 @dataclass
@@ -98,6 +117,10 @@ class Config:
     price_source: dict[str, Any]
     watchlist: list[dict[str, Any]] = field(default_factory=list)
     yield_venues: list[YieldVenue] = field(default_factory=list)
+    governance_spaces: list[GovernanceSpace] = field(default_factory=list)
+    governance_url: str = "https://hub.snapshot.org/graphql"
+    gas: dict[str, Any] = field(default_factory=dict)
+    digest: DigestSettings = field(default_factory=DigestSettings)
     tbill_url: str = "https://fred.stlouisfed.org/graph/fredgraph.csv?id=DTB3"
     db_path: Path = DEFAULT_DB_PATH
 
@@ -221,6 +244,7 @@ def load_config(path: str | os.PathLike | None = None) -> Config:
         better_venue_points=float(th.get("better_venue_points", 0.015)),
         yield_suspicious_apy=float(th.get("yield_suspicious_apy", 0.15)),
         tbill_days=int(th.get("tbill_days", 14)),
+        gas_cost_share=float(th.get("gas_cost_share", 0.005)),
     )
     if thresholds.lp_range_margin_ticks < 0:
         raise ConfigError("thresholds.lp_range_margin_ticks must not be negative")
@@ -241,6 +265,8 @@ def load_config(path: str | os.PathLike | None = None) -> Config:
             raise ConfigError(f"thresholds.{key} must be between 0 and 1")
     if thresholds.tbill_days < 1:
         raise ConfigError("thresholds.tbill_days must be at least 1")
+    if not 0 < thresholds.gas_cost_share < 1:
+        raise ConfigError("thresholds.gas_cost_share must be between 0 and 1")
 
     # Schedule -----------------------------------------------------------
     sc = _require(raw, "schedule", "config")
@@ -323,6 +349,49 @@ def load_config(path: str | os.PathLike | None = None) -> Config:
             )
         )
 
+    # Gas ----------------------------------------------------------------
+    # A missing block is not an error: the defaults are one swap's worth of gas
+    # against a $100 action, both written in fetch/gas.py and replaced here when
+    # config says otherwise.
+    gas = raw.get("gas") or {}
+    if not isinstance(gas, dict):
+        raise ConfigError("gas must be a mapping")
+    if gas.get("gas_units") is not None and int(gas["gas_units"]) <= 0:
+        raise ConfigError("gas.gas_units must be a positive integer")
+    if gas.get("amount_usd") is not None and float(gas["amount_usd"]) <= 0:
+        raise ConfigError("gas.amount_usd must be a positive amount")
+
+    # Governance ----------------------------------------------------------
+    # A named forum, read for the weekly digest. Proposals are never alerts.
+    gov_raw = raw.get("governance") or {}
+    if not isinstance(gov_raw, dict):
+        raise ConfigError("governance must be a mapping")
+    governance_spaces: list[GovernanceSpace] = []
+    for i, entry in enumerate(gov_raw.get("spaces") or []):
+        where = f"governance.spaces[{i}]"
+        if not isinstance(entry, dict):
+            raise ConfigError(f"{where} must be a mapping")
+        name = str(_require(entry, "name", where))
+        space = str(_require(entry, "space", where)).strip()
+        if not space:
+            raise ConfigError(f"{where}.space is empty")
+        governance_spaces.append(GovernanceSpace(name=name, space=space))
+
+    # Digest --------------------------------------------------------------
+    digest_raw = raw.get("digest") or {}
+    if not isinstance(digest_raw, dict):
+        raise ConfigError("digest must be a mapping")
+    digest = DigestSettings(
+        model=str(digest_raw.get("model") or DigestSettings.model),
+        api_url=str(digest_raw.get("api_url") or DigestSettings.api_url),
+        timeout_seconds=float(digest_raw.get("timeout_seconds") or 45),
+        weekly_day=int(digest_raw.get("weekly_day") or 1),
+    )
+    if not 1 <= digest.weekly_day <= 7:
+        raise ConfigError("digest.weekly_day must be an ISO weekday between 1 and 7")
+    if digest.timeout_seconds <= 0:
+        raise ConfigError("digest.timeout_seconds must be positive")
+
     price_source = dict(_require(raw, "price_source", "config"))
     for key in ("name", "url", "timeout_seconds", "retries"):
         _require(price_source, key, "price_source")
@@ -341,6 +410,10 @@ def load_config(path: str | os.PathLike | None = None) -> Config:
         price_source=price_source,
         watchlist=watchlist,
         yield_venues=yield_venues,
+        governance_spaces=governance_spaces,
+        governance_url=str(gov_raw.get("url") or Config.governance_url),
+        gas=dict(gas),
+        digest=digest,
         tbill_url=str(yield_raw.get("tbill_url") or Config.tbill_url),
         db_path=db_path,
     )

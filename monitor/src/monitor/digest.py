@@ -1,0 +1,453 @@
+"""The daily digest: numbers the program stored, then a few sentences about them.
+
+The model is optional and deliberately small. It never fetches and never decides:
+it is handed the snapshot the program already stored, and its reply is checked
+against those numbers before it goes out. A reply that invents a figure is
+rejected and asked for once more; if the second one is still wrong, or the model
+is unreachable, the templated summary is sent instead. The digest never fails
+because the model did.
+
+The template is also the floor of the spec: 4-8 sentences, every number from a
+stored row with its timestamp, one footer line, and no advice.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+from dataclasses import dataclass
+from datetime import timedelta
+
+import requests
+
+from . import __version__
+from .config import Config
+from .fetch.gas import SOURCE as GAS_SOURCE
+from .fetch.governance import Proposal
+from .fetch.yields import TB_SOURCE
+from .store import Store, iso, parse_iso, utc_now
+
+FOOTER = "Automated summary, not advice."
+USER_AGENT = f"crypto-monitor/{__version__} (read-only)"
+MAX_SENTENCES = 8
+
+NUMBER_RE = re.compile(r"\d[\d,]*(?:\.\d+)?")
+ISO_RE = re.compile(r"\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}Z)?")
+CLOCK_RE = re.compile(r"\b\d{1,2}:\d{2}\b")
+# A wildcard or placeholder in a reply is a sign the model did not use the
+# snapshot, so it counts as an invented figure too.
+PLACEHOLDER_RE = re.compile(r"\bX{2,}\b|\bN/?A\b|\bnan\b", re.I)
+
+
+class ModelUnavailable(Exception):
+    """The model could not be reached or refused the request. The template takes over."""
+
+
+@dataclass
+class Fact:
+    kind: str        # portfolio | position | yield | tbill | gas | price
+    label: str
+    text: str        # formatted for a sentence, e.g. "$611.87"
+    value: float
+    unit: str        # USD | RATIO | TOKEN
+    time: str        # the row's own timestamp
+
+
+def _money(value: float) -> str:
+    return f"${value:,.2f}"
+
+
+def _pct(value: float, places: int = 2) -> str:
+    return f"{value * 100:,.{places}f}%"
+
+
+def _cost(value: float) -> str:
+    """A fee: never rounded into a false zero just because it is below a cent."""
+    return f"${value:,.4f}" if 0 < value < 0.01 else _money(value)
+
+
+# ------------------------------------------------------------------ facts
+def collect_facts(cfg: Config, store: Store) -> list[Fact]:
+    """The numbers a digest may mention, each with the row it came from."""
+    facts: list[Fact] = []
+
+    total = store.latest_snapshot("total_value_usd", source="portfolio")
+    if total is not None:
+        facts.append(
+            Fact("portfolio", "portfolio total", _money(float(total["value"])),
+                 float(total["value"]), "USD", total["time"])
+        )
+
+    rows = store.conn.execute(
+        "SELECT s.source, s.key, s.value, s.time FROM snapshots s"
+        " WHERE s.source LIKE 'lp:%' AND s.key='value_usd'"
+        "   AND s.time = (SELECT MAX(t.time) FROM snapshots t"
+        "                 WHERE t.source=s.source AND t.key=s.key)"
+        " ORDER BY s.value DESC"
+    )
+    for row in rows:
+        parts = row["source"].split(":")
+        token_id = parts[-1] if len(parts) == 3 else row["source"]
+        facts.append(
+            Fact("position", f"lp #{token_id}", _money(float(row["value"])),
+                 float(row["value"]), "USD", row["time"])
+        )
+
+    for venue in cfg.yield_venues:
+        row = store.latest_snapshot("apy", source=f"yields:{venue.name}")
+        if row is None:
+            continue
+        facts.append(
+            Fact("yield", venue.name, _pct(float(row["value"])),
+                 float(row["value"]), "RATIO", row["time"])
+        )
+
+    bill = store.latest_snapshot("tbill_3m", source=f"{TB_SOURCE}:DTB3")
+    if bill is not None:
+        facts.append(
+            Fact("tbill", "3-month t-bill", _pct(float(bill["value"])),
+                 float(bill["value"]), "RATIO", bill["time"])
+        )
+
+    gas = store.latest_snapshot("cost_usd", source=GAS_SOURCE)
+    if gas is not None:
+        facts.append(
+            Fact("gas", "one routine transaction", _cost(float(gas["value"])),
+                 float(gas["value"]), "USD", gas["time"])
+        )
+
+    return facts
+
+
+def _fact(kind: str, facts: list[Fact]) -> Fact | None:
+    return next((f for f in facts if f.kind == kind), None)
+
+
+# --------------------------------------------------------------- template
+def templated_summary(cfg: Config, facts: list[Fact], pending: int, gaps: list[str]) -> str:
+    """4-8 sentences built only from stored rows. Never mentions a number it lacks."""
+    sentences: list[str] = []
+
+    total = _fact("portfolio", facts)
+    if total is None:
+        sentences.append(f"No portfolio total is stored as of {utc_now()}, so there is none to report.")
+    else:
+        sentences.append(f"The portfolio is worth {total.text} at {total.time}.")
+
+    positions = [f for f in facts if f.kind == "position"]
+    if positions:
+        total_lp = sum(f.value for f in positions)
+        if len(positions) == 1:
+            sentences.append(f"One lp position is worth {positions[0].text}, read {positions[0].time}.")
+        else:
+            sentences.append(
+                f"{len(positions)} lp positions hold {_money(total_lp)} in total, the largest"
+                f" at {positions[0].text} ({positions[0].time})."
+            )
+
+    yields = [f for f in facts if f.kind == "yield"]
+    bill = _fact("tbill", facts)
+    if yields:
+        paid = ", ".join(f"{f.label} {f.text}" for f in yields)
+        tail = f"; the 3-month bill is {bill.text} ({bill.time})" if bill else ""
+        sentences.append(f"Tracked rates: {paid}{tail}.")
+    elif gaps:
+        sentences.append("No venue rate was available for this digest.")
+
+    gas = _fact("gas", facts)
+    if gas is not None:
+        sentences.append(
+            f"One routine {cfg.gas.get('chain', 'bsc')} transaction costs {gas.text}"
+            f" at {gas.time}; what it is a share of is the amount in config.yaml."
+        )
+
+    if pending:
+        sentences.append(f"{pending} alert(s) were held for this digest and appear below.")
+
+    if gaps:
+        sentences.append(f"Unavailable this run: {', '.join(gaps)}.")
+
+    return " ".join(sentences[:MAX_SENTENCES])
+
+
+# ------------------------------------------------------------ number check
+def _norm(token: str) -> str:
+    value = token.replace(",", "").lstrip("+").strip()
+    if "." in value:
+        value = value.rstrip("0").rstrip(".")
+    return "0" if value in ("", "-0", "-") else value
+
+
+def numbers_in(text: str) -> set[str]:
+    """Every number in a piece of text, normalised, with dates and clock times removed.
+
+    Dates and times are the one thing a summary may say without the snapshot
+    holding that exact figure: they name when a row was read, not a value.
+    """
+    cleaned = ISO_RE.sub(" ", CLOCK_RE.sub(" ", text))
+    if PLACEHOLDER_RE.search(cleaned):
+        return {"<placeholder>"}
+    return {_norm(token) for token in NUMBER_RE.findall(cleaned)}
+
+
+def _variants(value: float, unit: str) -> set[str]:
+    out: set[str] = set()
+    for places in (0, 1, 2, 4):
+        out.add(_norm(f"{value:.{places}f}"))
+        out.add(_norm(f"{value:,.{places}f}"))
+    if unit == "RATIO":
+        for places in (0, 1, 2):
+            out.add(_norm(f"{value * 100:.{places}f}"))
+    return out
+
+
+def allowed_numbers(facts: list[Fact], context: str = "") -> set[str]:
+    allowed = numbers_in(context)
+    for fact in facts:
+        allowed |= _variants(fact.value, fact.unit)
+        allowed |= numbers_in(fact.text)
+    return allowed
+
+
+def invented_numbers(text: str, allowed: set[str]) -> list[str]:
+    """The figures in `text` that the snapshot does not hold, in the order they appear."""
+    cleaned = ISO_RE.sub(" ", CLOCK_RE.sub(" ", text))
+    bad = [token for token in NUMBER_RE.findall(cleaned) if _norm(token) not in allowed]
+    if PLACEHOLDER_RE.search(cleaned):
+        bad.append("<placeholder>")
+    return list(dict.fromkeys(bad))
+
+
+# ------------------------------------------------------------- the model
+def _api_key() -> str:
+    return (os.environ.get("OPENAI_API_KEY") or "").strip()
+
+
+def ai_enabled() -> bool:
+    return bool(_api_key())
+
+
+def _redact(text: str) -> str:
+    key = _api_key()
+    return text.replace(key, "<redacted>") if key else text
+
+
+def _system_prompt(cfg: Config) -> str:
+    return (
+        "You write a short daily summary of a read-only crypto monitor for its owner. "
+        "You are given a JSON snapshot of stored readings, the alerts held for this digest, "
+        "and the sources that were unavailable.\n"
+        "Rules, all strict:\n"
+        f"- {4}-{MAX_SENTENCES} sentences of plain text, no headings, no bullets, no emoji.\n"
+        "- Use only numbers that appear in the snapshot. Do not compute, round to a number "
+        "not in the snapshot, or estimate. If a figure is missing, say it is unavailable.\n"
+        "- Do not give advice, predictions or recommendations, and never say to buy, sell, "
+        "exit or move anything.\n"
+        "- Explain what changed and what it means in dollars where the snapshot supports it.\n"
+        "- No financial-advisor boilerplate, no 'consult a professional'.\n"
+        "- Write like a person briefing someone who knows the positions, not like a report."
+    )
+
+
+def _ask(cfg: Config, payload: dict, correction: str = "") -> str:
+    key = _api_key()
+    if not key:
+        raise ModelUnavailable("OPENAI_API_KEY is not set in monitor/.env")
+    messages = [
+        {"role": "system", "content": _system_prompt(cfg)},
+        {"role": "user", "content": json.dumps(payload, ensure_ascii=False, sort_keys=True)},
+    ]
+    if correction:
+        messages.append({"role": "user", "content": correction})
+    body = {"model": cfg.digest.model, "messages": messages, "temperature": 0.2}
+    try:
+        resp = requests.post(
+            cfg.digest.api_url,
+            json=body,
+            timeout=cfg.digest.timeout_seconds,
+            headers={
+                "Authorization": f"Bearer {key}",
+                "Content-Type": "application/json",
+                "User-Agent": USER_AGENT,
+            },
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        text = data["choices"][0]["message"]["content"]
+    except Exception as exc:  # noqa: BLE001 - any failure means the template speaks
+        raise ModelUnavailable(_redact(f"{type(exc).__name__}: {exc}")) from None
+    if not isinstance(text, str) or not text.strip():
+        raise ModelUnavailable("the model returned no text")
+    return text.strip()
+
+
+def summary(
+    cfg: Config, facts: list[Fact], pending: list, gaps: list[str]
+) -> tuple[str, str, str]:
+    """(summary, how, note): how is `ai` or `template`, note says why the template spoke."""
+    template = templated_summary(cfg, facts, len(pending), gaps)
+    if not ai_enabled():
+        return template, "template", "OPENAI_API_KEY is not set"
+
+    payload = {
+        "facts": [
+            {"what": f.label, "value": f.text, "unit": f.unit, "read_at": f.time}
+            for f in facts
+        ],
+        "alerts_held": [
+            {"rule": row["rule"], "at": row["time"], "what": row["message"].splitlines()[0]}
+            for row in pending
+        ],
+        "unavailable": gaps,
+        "today": utc_now(),
+    }
+    allowed = allowed_numbers(facts, template)
+
+    try:
+        reply = _ask(cfg, payload)
+    except ModelUnavailable as exc:
+        return template, "template", f"model unreachable ({exc})"
+
+    bad = invented_numbers(reply, allowed)
+    if not bad:
+        return reply, "ai", ""
+
+    correction = (
+        "Your reply used numbers that are not in the snapshot: "
+        + ", ".join(bad)
+        + ". Rewrite it using only numbers that appear in the snapshot, or say the figure "
+        "is unavailable."
+    )
+    try:
+        reply = _ask(cfg, payload, correction)
+    except ModelUnavailable as exc:
+        return template, "template", f"model unreachable on retry ({exc})"
+
+    bad = invented_numbers(reply, allowed)
+    if bad:
+        return template, "template", f"model reply rejected twice (invented: {', '.join(bad)})"
+    return reply, "ai", ""
+
+
+# ------------------------------------------------------------- weekly
+def weekly_review(cfg: Config, store: Store) -> str:
+    """Where the yield came from and what moved, from stored rows only.
+
+    A figure that is not in the store is named as missing rather than guessed: a
+    review that claims fee income it did not measure is the failure mode the spec
+    calls out first.
+    """
+    at_now = utc_now()
+    lines: list[str] = []
+
+    total = store.latest_snapshot("total_value_usd", source="portfolio")
+    cutoff = iso(parse_iso(at_now) - timedelta(days=7))
+    then = store.snapshot_at_or_before("total_value_usd", cutoff, source="portfolio")
+    if total is not None and then is not None:
+        change = (float(total["value"]) - float(then["value"])) / float(then["value"])
+        lines.append(
+            f"Portfolio {_money(float(then['value']))} on {then['time']} to"
+            f" {_money(float(total['value']))} on {total['time']}, {change * 100:+.2f}%."
+        )
+    else:
+        lines.append("Portfolio change over the week is unavailable: no 7-day-old total is stored.")
+
+    held = [v for v in cfg.yield_venues if v.held]
+    for venue in held:
+        latest = store.latest_snapshot("apy", source=f"yields:{venue.name}")
+        old = store.snapshot_at_or_before("apy", cutoff, source=f"yields:{venue.name}")
+        if latest is None or old is None:
+            lines.append(f"{venue.name} has no 7-day rate history yet.")
+            continue
+        gap = float(latest["value"]) - float(old["value"])
+        lines.append(
+            f"{venue.name} paid {_pct(float(latest['value']))} against"
+            f" {_pct(float(old['value']))} a week earlier ({gap * 100:+.2f} points)."
+        )
+    if not held:
+        lines.append("No venue is marked as held, so there is no held yield to review.")
+
+    fees = []
+    for row in store.conn.execute(
+        "SELECT DISTINCT source FROM snapshots WHERE source LIKE 'lp:%' AND key='fees_usd'"
+    ):
+        latest = store.latest_snapshot("fees_usd", source=row["source"])
+        old = store.snapshot_at_or_before("fees_usd", cutoff, source=row["source"])
+        if latest is None or old is None:
+            continue
+        token_id = row["source"].split(":")[-1]
+        fees.append((token_id, float(latest["value"]) - float(old["value"])))
+    if fees:
+        earned = ", ".join(f"#{token_id} {_money(delta)}" for token_id, delta in fees)
+        lines.append(f"Uncollected fees grew by {earned} over the week (token prices move with them).")
+    else:
+        lines.append(
+            "Fee income over the week is unavailable: no 7-day-old fee read is stored for any"
+            " position, so this review cannot say how much fees offset the move."
+        )
+
+    return " ".join(lines)
+
+
+# ------------------------------------------------------------- governance
+def governance_section(proposals: list[Proposal], issues: list[str], days: int) -> str:
+    """The weekly governance lines, including an empty week: silence would read as broken."""
+    head = f"Governance — new proposals in the last {days} days"
+    blocks: list[str] = []
+    for proposal in proposals:
+        blocks.append(
+            f"- {proposal.name}: {proposal.title} ({proposal.state}, {proposal.created})\n"
+            f"  {proposal.url}"
+        )
+    for issue in issues:
+        blocks.append(f"- unavailable: {issue}")
+    if not proposals:
+        return f"Governance — no new proposals in the last {days} days"
+    return "\n".join([head, *blocks])
+
+
+# ------------------------------------------------------------- assembly
+def compose(
+    cfg: Config,
+    store: Store,
+    pending: list,
+    summary_text: str,
+    governance: str = "",
+    weekly: str = "",
+    limit: int = 3800,
+) -> str:
+    """The whole message, newest alerts first, cut to fit one Telegram message."""
+    parts = [f"Crypto monitor digest — {utc_now()[:10]}", summary_text]
+    if weekly:
+        parts.append(f"Weekly review\n{weekly}")
+    if governance:
+        parts.append(governance)
+
+    if pending:
+        head = f"Held alerts — {len(pending)} since the last digest"
+        blocks: list[str] = []
+        used = sum(len(part) for part in parts) + len(head)
+        for row in pending:
+            block = f"[{row['severity']}] {row['rule']} — {row['time']}\n{row['message']}"
+            if used + len(block) > limit:
+                break
+            blocks.append(block)
+            used += len(block)
+        omitted = len(pending) - len(blocks)
+        section = "\n\n".join([head, *blocks])
+        if omitted:
+            section += f"\n({omitted} older held alert(s) not shown)"
+        parts.append(section)
+
+    parts.append(FOOTER)
+    return "\n\n".join(parts)
+
+
+def gaps_from_status(store: Store) -> list[str]:
+    """Sources whose last read failed, for the 'unavailable' sentence."""
+    return [
+        row["source"]
+        for row in store.fetch_status()
+        if int(row["consecutive_failures"]) > 0
+    ]
