@@ -107,3 +107,9 @@ def test_section_names_the_space_title_state_and_link():
 
 def test_an_empty_week_still_says_it_was_checked():
     assert governance_section([], [], 7) == "Governance — no new proposals in the last 7 days"
+
+
+def test_a_week_the_hub_did_not_answer_is_not_a_quiet_week():
+    text = governance_section([], ["cakevote.eth unreachable after 3 attempts"], 7)
+    assert "no proposal could be read" in text
+    assert "unavailable: cakevote.eth" in text

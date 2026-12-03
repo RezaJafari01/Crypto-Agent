@@ -18,7 +18,7 @@ import requests
 
 from .. import __version__
 from ..config import Config
-from ..store import Store, iso, utc_now
+from ..store import Store, iso
 
 SOURCE = "snapshot_governance"
 HUB = "https://hub.snapshot.org/graphql"
@@ -134,15 +134,12 @@ def new_proposals(
     cfg: Config, store: Store, days: int = 7
 ) -> tuple[list[Proposal], list[str]]:
     """Proposals not already written down as seen, with any space that did not answer."""
-    if not cfg.governance_spaces:
-        return [], []
     proposals, issues = fetch_proposals(cfg, days=days)
     return [p for p in proposals if not _seen(store, p)], issues
 
 
 def mark_seen(store: Store, proposals: list[Proposal]) -> None:
     """Record proposals so the next weekly digest does not repeat them."""
-    stamp = utc_now()
     for proposal in proposals:
         created = datetime.strptime(proposal.created, "%Y-%m-%dT%H:%M:%SZ").replace(
             tzinfo=timezone.utc
@@ -154,6 +151,4 @@ def mark_seen(store: Store, proposals: list[Proposal]) -> None:
             "UNIXTS",
             proposal.created,
         )
-    # The stamp is not used as a fact; it exists so an empty weekly section can say
-    # when the hub was last read without claiming it was read now.
-    store.record_snapshot(SOURCE, "last_read", 1, "BOOL", stamp)
+

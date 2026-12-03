@@ -32,7 +32,9 @@ FOOTER = "Automated summary, not advice."
 USER_AGENT = f"crypto-monitor/{__version__} (read-only)"
 MAX_SENTENCES = 8
 
-NUMBER_RE = re.compile(r"\d[\d,]*(?:\.\d+)?")
+# A figure, with the minus in front of it when the minus is a sign. A hyphen
+# joining two figures ("4.21-4.22") is punctuation, not a sign, so it stays out.
+NUMBER_RE = re.compile(r"(?<![0-9A-Za-z.])(-?)\$?(\d[\d,]*(?:\.\d+)?)")
 ISO_RE = re.compile(r"\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}Z)?")
 CLOCK_RE = re.compile(r"\b\d{1,2}:\d{2}\b")
 # A wildcard or placeholder in a reply is a sign the model did not use the
@@ -64,7 +66,12 @@ def _pct(value: float, places: int = 2) -> str:
 
 def _cost(value: float) -> str:
     """A fee: never rounded into a false zero just because it is below a cent."""
-    return f"${value:,.4f}" if 0 < value < 0.01 else _money(value)
+    if value <= 0 or value >= 0.01:
+        return _money(value)
+    places = 4
+    while places < 12 and round(value, places) == 0:
+        places += 1
+    return f"${value:,.{places}f}"
 
 
 # ------------------------------------------------------------------ facts
@@ -87,8 +94,7 @@ def collect_facts(cfg: Config, store: Store) -> list[Fact]:
         " ORDER BY s.value DESC"
     )
     for row in rows:
-        parts = row["source"].split(":")
-        token_id = parts[-1] if len(parts) == 3 else row["source"]
+        token_id = row["source"].rsplit(":", 1)[-1]
         facts.append(
             Fact("position", f"lp #{token_id}", _money(float(row["value"])),
                  float(row["value"]), "USD", row["time"])
@@ -152,8 +158,6 @@ def templated_summary(cfg: Config, facts: list[Fact], pending: int, gaps: list[s
         paid = ", ".join(f"{f.label} {f.text}" for f in yields)
         tail = f"; the 3-month bill is {bill.text} ({bill.time})" if bill else ""
         sentences.append(f"Tracked rates: {paid}{tail}.")
-    elif gaps:
-        sentences.append("No venue rate was available for this digest.")
 
     gas = _fact("gas", facts)
     if gas is not None:
@@ -168,7 +172,7 @@ def templated_summary(cfg: Config, facts: list[Fact], pending: int, gaps: list[s
     if gaps:
         sentences.append(f"Unavailable this run: {', '.join(gaps)}.")
 
-    return " ".join(sentences[:MAX_SENTENCES])
+    return " ".join(sentences)
 
 
 # ------------------------------------------------------------ number check
@@ -179,41 +183,45 @@ def _norm(token: str) -> str:
     return "0" if value in ("", "-0", "-") else value
 
 
-def numbers_in(text: str) -> set[str]:
-    """Every number in a piece of text, normalised, with dates and clock times removed.
+def _tokens(text: str) -> list[str]:
+    """Every figure in a piece of text, signed and as written."""
+    return [f"{sign}{digits}" for sign, digits in NUMBER_RE.findall(text)]
 
-    Dates and times are the one thing a summary may say without the snapshot
-    holding that exact figure: they name when a row was read, not a value.
-    """
-    cleaned = ISO_RE.sub(" ", CLOCK_RE.sub(" ", text))
+
+def _undated(text: str) -> str:
+    """The text without dates and clock times: they name when a row was read, not a value."""
+    return ISO_RE.sub(" ", CLOCK_RE.sub(" ", text))
+
+
+def numbers_in(text: str) -> set[str]:
+    """Every number in a piece of text, normalised, with dates and clock times removed."""
+    cleaned = _undated(text)
     if PLACEHOLDER_RE.search(cleaned):
         return {"<placeholder>"}
-    return {_norm(token) for token in NUMBER_RE.findall(cleaned)}
+    return {_norm(token) for token in _tokens(cleaned)}
 
 
-def _variants(value: float, unit: str) -> set[str]:
-    out: set[str] = set()
-    for places in (0, 1, 2, 4):
-        out.add(_norm(f"{value:.{places}f}"))
-        out.add(_norm(f"{value:,.{places}f}"))
-    if unit == "RATIO":
-        for places in (0, 1, 2):
-            out.add(_norm(f"{value * 100:.{places}f}"))
-    return out
+def _spellings(value: float) -> set[str]:
+    """The stored value itself, written out.
+
+    One spelling only: a rounded (619 for 619.21) or negated (-619.21) figure is
+    a different figure from the one the snapshot holds, so it is not allowed.
+    """
+    return {_norm(f"{value:.10f}")}
 
 
 def allowed_numbers(facts: list[Fact], context: str = "") -> set[str]:
     allowed = numbers_in(context)
     for fact in facts:
-        allowed |= _variants(fact.value, fact.unit)
+        allowed |= _spellings(fact.value)
         allowed |= numbers_in(fact.text)
     return allowed
 
 
 def invented_numbers(text: str, allowed: set[str]) -> list[str]:
     """The figures in `text` that the snapshot does not hold, in the order they appear."""
-    cleaned = ISO_RE.sub(" ", CLOCK_RE.sub(" ", text))
-    bad = [token for token in NUMBER_RE.findall(cleaned) if _norm(token) not in allowed]
+    cleaned = _undated(text)
+    bad = [token for token in _tokens(cleaned) if _norm(token) not in allowed]
     if PLACEHOLDER_RE.search(cleaned):
         bad.append("<placeholder>")
     return list(dict.fromkeys(bad))
@@ -228,9 +236,9 @@ def ai_enabled() -> bool:
     return bool(_api_key())
 
 
-def _redact(text: str) -> str:
-    key = _api_key()
-    return text.replace(key, "<redacted>") if key else text
+def _redact(text: str, key: str) -> str:
+    """Strip the key from anything that might be printed or stored."""
+    return text.replace(key, "<redacted>")
 
 
 def _system_prompt(cfg: Config) -> str:
@@ -276,7 +284,7 @@ def _ask(cfg: Config, payload: dict, correction: str = "") -> str:
         data = resp.json()
         text = data["choices"][0]["message"]["content"]
     except Exception as exc:  # noqa: BLE001 - any failure means the template speaks
-        raise ModelUnavailable(_redact(f"{type(exc).__name__}: {exc}")) from None
+        raise ModelUnavailable(_redact(f"{type(exc).__name__}: {exc}", key)) from None
     if not isinstance(text, str) or not text.strip():
         raise ModelUnavailable("the model returned no text")
     return text.strip()
@@ -393,24 +401,26 @@ def weekly_review(cfg: Config, store: Store) -> str:
 # ------------------------------------------------------------- governance
 def governance_section(proposals: list[Proposal], issues: list[str], days: int) -> str:
     """The weekly governance lines, including an empty week: silence would read as broken."""
-    head = f"Governance — new proposals in the last {days} days"
-    blocks: list[str] = []
-    for proposal in proposals:
-        blocks.append(
-            f"- {proposal.name}: {proposal.title} ({proposal.state}, {proposal.created})\n"
-            f"  {proposal.url}"
-        )
-    for issue in issues:
-        blocks.append(f"- unavailable: {issue}")
-    if not proposals:
+    blocks = [
+        f"- {proposal.name}: {proposal.title} ({proposal.state}, {proposal.created})\n"
+        f"  {proposal.url}"
+        for proposal in proposals
+    ]
+    blocks += [f"- unavailable: {issue}" for issue in issues]
+    if not blocks:
         return f"Governance — no new proposals in the last {days} days"
+    # A hub that did not answer must not read as a quiet week, so the heading
+    # says which of the two this is before the blocks explain it.
+    head = (
+        f"Governance — new proposals in the last {days} days"
+        if proposals
+        else "Governance — no proposal could be read this week"
+    )
     return "\n".join([head, *blocks])
 
 
 # ------------------------------------------------------------- assembly
 def compose(
-    cfg: Config,
-    store: Store,
     pending: list,
     summary_text: str,
     governance: str = "",

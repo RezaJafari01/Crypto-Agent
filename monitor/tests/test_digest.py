@@ -83,6 +83,25 @@ def test_an_invented_figure_is_named(cfg_with_rates, seeded):
     assert invented_numbers("Read at 2026-12-01T00:00:00Z, 14:02 UTC.", allowed) == []
 
 
+def test_the_guardrail_admits_only_the_figures_the_store_holds(cfg_with_rates, seeded):
+    allowed = allowed_numbers(collect_facts(cfg_with_rates, seeded))
+    # The stored figures, as the digest writes them and as plain decimals.
+    assert invented_numbers("$611.87 at 4.21% against 4.22% (0.0421 stored).", allowed) == []
+    # A rounded, a negated and an unrelated figure are each an invention.
+    assert invented_numbers("It is worth $611.", allowed) == ["611"]
+    assert invented_numbers("It is worth -$611.87.", allowed) == ["-611.87"]
+    assert invented_numbers("It is worth $611.88.", allowed) == ["611.88"]
+    # A hyphen between two figures is punctuation, not a minus sign.
+    assert invented_numbers("The venue pays 4.21-4.30%.", allowed) == ["4.30"]
+
+
+def test_a_fee_below_a_cent_never_prints_as_a_zero():
+    from monitor.digest import _cost
+
+    assert _cost(0.0039) == "$0.0039"
+    assert _cost(0.000012) != "$0.0000"
+
+
 def test_a_placeholder_counts_as_invented(cfg_with_rates, seeded):
     facts = collect_facts(cfg_with_rates, seeded)
     assert invented_numbers("The rate is N/A today.", allowed_numbers(facts)) == ["<placeholder>"]
@@ -149,7 +168,7 @@ def test_compose_keeps_the_newest_alerts_and_drops_the_oldest(cfg_with_rates):
          "message": "x" * 200}
         for i in range(8, 0, -1)
     ]
-    text = compose(cfg_with_rates, None, rows, "Summary here.", limit=900)
+    text = compose(rows, "Summary here.", limit=900)
     assert text.startswith("Crypto monitor digest")
     assert text.endswith(FOOTER)
     assert "not shown)" in text
