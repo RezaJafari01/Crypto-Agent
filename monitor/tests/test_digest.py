@@ -60,7 +60,7 @@ def delivered(cfg, text):
 
 def test_snapshot_with_three_values_mentions_only_those_three(cfg_with_rates, seeded):
     facts = collect_facts(cfg_with_rates, seeded)
-    text = templated_summary(cfg_with_rates, facts, pending=0, gaps=[])
+    text = templated_summary(cfg_with_rates, facts, gaps=[])
     figures = set(re.findall(r"\$[\d,]+\.\d+|\d+\.\d+%", text))
     assert figures == {"$611.87", "4.21%", "4.22%"}, text
     assert "unavailable" not in text.lower()
@@ -93,6 +93,46 @@ def test_the_guardrail_admits_only_the_figures_the_store_holds(cfg_with_rates, s
     assert invented_numbers("It is worth $611.88.", allowed) == ["611.88"]
     # A hyphen between two figures is punctuation, not a minus sign.
     assert invented_numbers("The venue pays 4.21-4.30%.", allowed) == ["4.30"]
+
+
+def test_the_templates_counts_and_labels_are_facts_of_their_own(cfg_with_rates, seeded):
+    with Store(cfg_with_rates.db_path) as store:
+        stamp = utc_now()
+        store.record_snapshot("lp:1", "value_usd", 300.0, "USD", stamp)
+        store.record_snapshot("lp:2", "value_usd", 100.0, "USD", stamp)
+
+    facts = collect_facts(cfg_with_rates, seeded)
+    count = next(f for f in facts if f.kind == "lp_count")
+    combined = next(f for f in facts if f.kind == "lp_total")
+    assert (count.text, count.value) == ("2", 2.0)
+    assert (combined.text, combined.value) == ("$400.00", 400.0)
+    assert count.time == combined.time == next(f for f in facts if f.kind == "position").time
+
+    allowed = allowed_numbers(facts)
+    assert invented_numbers("2 lp positions hold $400.00 in total.", allowed) == []
+    # The template also writes "3-month" and "lps"; neither is a free figure, and
+    # a count the rows do not support is still an invention.
+    assert invented_numbers("4 lp positions hold $400.00.", allowed) == ["4"]
+    assert invented_numbers("The 3-month t-bill pays 4.22%.", allowed) == []
+
+
+def test_the_held_alert_count_is_a_fact_not_a_loose_number(cfg_with_rates, seeded, monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    reply = "2 alerts were held and the portfolio is $611.87."
+    monkeypatch.setattr("monitor.digest._ask", lambda cfg, payload, correction="": reply)
+    rows = [
+        {"id": i, "severity": "digest", "rule": "watchlist_level",
+         "time": utc_now(), "message": "m"}
+        for i in (1, 2)
+    ]
+    facts = collect_facts(cfg_with_rates, seeded)
+    text, how, _ = summary(cfg_with_rates, facts, rows, [])
+    assert (text, how) == (reply, "ai")
+    # With one held alert, the same "2" has no fact behind it any more.
+    text, how, note = summary(cfg_with_rates, facts, rows[:1], [])
+    assert how == "template"
+    assert "invented: 2" in note
+    assert "1 alert(s) were held" in text
 
 
 def test_a_fee_below_a_cent_never_prints_as_a_zero():

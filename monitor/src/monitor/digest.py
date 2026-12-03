@@ -48,7 +48,7 @@ class ModelUnavailable(Exception):
 
 @dataclass
 class Fact:
-    kind: str        # portfolio | position | yield | tbill | gas | price
+    kind: str        # portfolio | position | lp_count | lp_total | yield | tbill | gas | pending
     label: str
     text: str        # formatted for a sentence, e.g. "$611.87"
     value: float
@@ -93,11 +93,26 @@ def collect_facts(cfg: Config, store: Store) -> list[Fact]:
         "                 WHERE t.source=s.source AND t.key=s.key)"
         " ORDER BY s.value DESC"
     )
+    positions: list[Fact] = []
     for row in rows:
         token_id = row["source"].rsplit(":", 1)[-1]
-        facts.append(
+        positions.append(
             Fact("position", f"lp #{token_id}", _money(float(row["value"])),
                  float(row["value"]), "USD", row["time"])
+        )
+    facts.extend(positions)
+    if positions:
+        # The digest's own counts and sums are facts too: each one is computed
+        # from the position rows above, so the template never states a figure
+        # the guardrail has no fact behind.
+        read_at = max(f.time for f in positions)
+        count = len(positions)
+        combined = sum(f.value for f in positions)
+        facts.append(
+            Fact("lp_count", "lp positions tracked", str(count), float(count), "COUNT", read_at)
+        )
+        facts.append(
+            Fact("lp_total", "lp positions combined", _money(combined), combined, "USD", read_at)
         )
 
     for venue in cfg.yield_venues:
@@ -131,24 +146,25 @@ def _fact(kind: str, facts: list[Fact]) -> Fact | None:
 
 
 # --------------------------------------------------------------- template
-def templated_summary(cfg: Config, facts: list[Fact], pending: int, gaps: list[str]) -> str:
-    """4-8 sentences built only from stored rows. Never mentions a number it lacks."""
+def templated_summary(cfg: Config, facts: list[Fact], gaps: list[str]) -> str:
+    """4-8 sentences built only from facts. Never mentions a number it lacks."""
     sentences: list[str] = []
 
-    total = _fact("portfolio", facts)
-    if total is None:
+    worth = _fact("portfolio", facts)
+    if worth is None:
         sentences.append(f"No portfolio total is stored as of {utc_now()}, so there is none to report.")
     else:
-        sentences.append(f"The portfolio is worth {total.text} at {total.time}.")
+        sentences.append(f"The portfolio is worth {worth.text} at {worth.time}.")
 
     positions = [f for f in facts if f.kind == "position"]
-    if positions:
-        total_lp = sum(f.value for f in positions)
-        if len(positions) == 1:
+    count = _fact("lp_count", facts)
+    combined = _fact("lp_total", facts)
+    if count and combined and positions:
+        if count.value == 1:
             sentences.append(f"One lp position is worth {positions[0].text}, read {positions[0].time}.")
         else:
             sentences.append(
-                f"{len(positions)} lp positions hold {_money(total_lp)} in total, the largest"
+                f"{count.text} lp positions hold {combined.text} in total, the largest"
                 f" at {positions[0].text} ({positions[0].time})."
             )
 
@@ -156,7 +172,7 @@ def templated_summary(cfg: Config, facts: list[Fact], pending: int, gaps: list[s
     bill = _fact("tbill", facts)
     if yields:
         paid = ", ".join(f"{f.label} {f.text}" for f in yields)
-        tail = f"; the 3-month bill is {bill.text} ({bill.time})" if bill else ""
+        tail = f"; the {bill.label} is {bill.text} ({bill.time})" if bill else ""
         sentences.append(f"Tracked rates: {paid}{tail}.")
 
     gas = _fact("gas", facts)
@@ -166,8 +182,9 @@ def templated_summary(cfg: Config, facts: list[Fact], pending: int, gaps: list[s
             f" at {gas.time}; what it is a share of is the amount in config.yaml."
         )
 
-    if pending:
-        sentences.append(f"{pending} alert(s) were held for this digest and appear below.")
+    held = _fact("pending", facts)
+    if held is not None:
+        sentences.append(f"{held.text} alert(s) were held for this digest and appear below.")
 
     if gaps:
         sentences.append(f"Unavailable this run: {', '.join(gaps)}.")
@@ -210,11 +227,18 @@ def _spellings(value: float) -> set[str]:
     return {_norm(f"{value:.10f}")}
 
 
-def allowed_numbers(facts: list[Fact], context: str = "") -> set[str]:
-    allowed = numbers_in(context)
+def allowed_numbers(facts: list[Fact]) -> set[str]:
+    """The figures the facts hold: each fact's value, its written form, its label.
+
+    There is no blanket allowance for the template's prose. A count or a sum the
+    template prints is admitted because it is a fact of its own (lp_count,
+    lp_total, pending), not because it happens to sit in the text.
+    """
+    allowed: set[str] = set()
     for fact in facts:
         allowed |= _spellings(fact.value)
         allowed |= numbers_in(fact.text)
+        allowed |= numbers_in(fact.label)
     return allowed
 
 
@@ -290,18 +314,28 @@ def _ask(cfg: Config, payload: dict, correction: str = "") -> str:
     return text.strip()
 
 
+def _pending_fact(pending: list) -> Fact | None:
+    """How many alerts this digest carries, as a figure with a fact behind it."""
+    if not pending:
+        return None
+    count = len(pending)
+    return Fact("pending", "alerts held for this digest", str(count), float(count), "COUNT", utc_now())
+
+
 def summary(
     cfg: Config, facts: list[Fact], pending: list, gaps: list[str]
 ) -> tuple[str, str, str]:
     """(summary, how, note): how is `ai` or `template`, note says why the template spoke."""
-    template = templated_summary(cfg, facts, len(pending), gaps)
+    pending_fact = _pending_fact(pending)
+    counted = [*facts, pending_fact] if pending_fact else list(facts)
+    template = templated_summary(cfg, counted, gaps)
     if not ai_enabled():
         return template, "template", "OPENAI_API_KEY is not set"
 
     payload = {
         "facts": [
             {"what": f.label, "value": f.text, "unit": f.unit, "read_at": f.time}
-            for f in facts
+            for f in counted
         ],
         "alerts_held": [
             {"rule": row["rule"], "at": row["time"], "what": row["message"].splitlines()[0]}
@@ -310,7 +344,7 @@ def summary(
         "unavailable": gaps,
         "today": utc_now(),
     }
-    allowed = allowed_numbers(facts, template)
+    allowed = allowed_numbers(counted)
 
     try:
         reply = _ask(cfg, payload)
