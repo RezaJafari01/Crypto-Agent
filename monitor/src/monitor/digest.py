@@ -23,7 +23,7 @@ import requests
 
 from . import __version__
 from .config import Config
-from .fetch.gas import SOURCE as GAS_SOURCE
+from .fetch.gas import SOURCE as GAS_SOURCE, settings as gas_settings
 from .fetch.governance import Proposal
 from .fetch.yields import TB_SOURCE
 from .store import Store, iso, parse_iso, utc_now
@@ -48,7 +48,7 @@ class ModelUnavailable(Exception):
 
 @dataclass
 class Fact:
-    kind: str        # portfolio | position | lp_count | lp_total | yield | tbill | gas | pending
+    kind: str        # portfolio | position | lp_count | lp_total | lp_largest | yield | tbill | gas | pending
     label: str
     text: str        # formatted for a sentence, e.g. "$611.87"
     value: float
@@ -102,17 +102,21 @@ def collect_facts(cfg: Config, store: Store) -> list[Fact]:
         )
     facts.extend(positions)
     if positions:
-        # The digest's own counts and sums are facts too: each one is computed
-        # from the position rows above, so the template never states a figure
-        # the guardrail has no fact behind.
+        # The digest's own count, sum and largest are facts too: each one is
+        # computed from the rows above, so the template prints no figure that
+        # has no fact behind it.
         read_at = max(f.time for f in positions)
         count = len(positions)
         combined = sum(f.value for f in positions)
+        largest = max(positions, key=lambda f: f.value)
         facts.append(
             Fact("lp_count", "lp positions tracked", str(count), float(count), "COUNT", read_at)
         )
         facts.append(
             Fact("lp_total", "lp positions combined", _money(combined), combined, "USD", read_at)
+        )
+        facts.append(
+            Fact("lp_largest", "largest lp position", largest.text, largest.value, "USD", largest.time)
         )
 
     for venue in cfg.yield_venues:
@@ -156,16 +160,18 @@ def templated_summary(cfg: Config, facts: list[Fact], gaps: list[str]) -> str:
     else:
         sentences.append(f"The portfolio is worth {worth.text} at {worth.time}.")
 
-    positions = [f for f in facts if f.kind == "position"]
     count = _fact("lp_count", facts)
     combined = _fact("lp_total", facts)
-    if count and combined and positions:
+    largest = _fact("lp_largest", facts)
+    if count and combined and largest:
         if count.value == 1:
-            sentences.append(f"One lp position is worth {positions[0].text}, read {positions[0].time}.")
+            sentences.append(
+                f"One lp position is worth {combined.text}, read {combined.time}."
+            )
         else:
             sentences.append(
                 f"{count.text} lp positions hold {combined.text} in total, the largest"
-                f" at {positions[0].text} ({positions[0].time})."
+                f" at {largest.text} ({largest.time})."
             )
 
     yields = [f for f in facts if f.kind == "yield"]
@@ -177,8 +183,9 @@ def templated_summary(cfg: Config, facts: list[Fact], gaps: list[str]) -> str:
 
     gas = _fact("gas", facts)
     if gas is not None:
+        chain, _, _ = gas_settings(cfg)
         sentences.append(
-            f"One routine {cfg.gas.get('chain', 'bsc')} transaction costs {gas.text}"
+            f"One routine {chain} transaction costs {gas.text}"
             f" at {gas.time}; what it is a share of is the amount in config.yaml."
         )
 
@@ -194,10 +201,10 @@ def templated_summary(cfg: Config, facts: list[Fact], gaps: list[str]) -> str:
 
 # ------------------------------------------------------------ number check
 def _norm(token: str) -> str:
-    value = token.replace(",", "").lstrip("+").strip()
+    value = token.replace(",", "").lstrip("+")
     if "." in value:
         value = value.rstrip("0").rstrip(".")
-    return "0" if value in ("", "-0", "-") else value
+    return "0" if value == "-0" else value
 
 
 def _tokens(text: str) -> list[str]:
