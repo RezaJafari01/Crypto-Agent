@@ -102,12 +102,10 @@ def collect_facts(cfg: Config, store: Store) -> list[Fact]:
         )
     facts.extend(positions)
     if positions:
-        # The digest's own count, sum and largest are facts too: each one is
-        # computed from the rows above, so the template prints no figure that
-        # has no fact behind it.
-        # The rows need not have been read at the same time, so the sum is only
-        # as fresh as its oldest part: the count and the total carry that time,
-        # not the newest one, which would present a partly stale sum as fresh.
+        # The digest's own count, sum and largest are facts too, so the template
+        # prints no figure that has no fact behind it. The rows need not have
+        # been read together, and a sum is only as fresh as its oldest part, so
+        # the count and the total carry that time rather than the newest one.
         read_at = min(f.time for f in positions)
         count = len(positions)
         combined = sum(f.value for f in positions)
@@ -152,6 +150,12 @@ def _fact(kind: str, facts: list[Fact]) -> Fact | None:
     return next((f for f in facts if f.kind == kind), None)
 
 
+def _freshness(rows: list[Fact]) -> str:
+    """How fresh a set of rows is: one time when they agree, the range when they do not."""
+    first, last = min(f.time for f in rows), max(f.time for f in rows)
+    return f"read {first}" if first == last else f"read between {first} and {last}"
+
+
 # --------------------------------------------------------------- template
 def templated_summary(cfg: Config, facts: list[Fact], gaps: list[str]) -> str:
     """4-8 sentences built only from facts. Never mentions a number it lacks."""
@@ -167,16 +171,12 @@ def templated_summary(cfg: Config, facts: list[Fact], gaps: list[str]) -> str:
     combined = _fact("lp_total", facts)
     largest = _fact("lp_largest", facts)
     if count and combined and largest:
+        fresh = _freshness([f for f in facts if f.kind == "position"])
         if count.value == 1:
-            sentences.append(
-                f"One lp position is worth {combined.text}, read {combined.time}."
-            )
+            sentences.append(f"One lp position is worth {combined.text}, {fresh}.")
         else:
-            times = [f.time for f in facts if f.kind == "position"]
-            span = (f"read {combined.time}" if min(times) == max(times)
-                    else f"read between {min(times)} and {max(times)}")
             sentences.append(
-                f"{count.text} lp positions hold {combined.text} in total ({span}),"
+                f"{count.text} lp positions hold {combined.text} in total ({fresh}),"
                 f" the largest at {largest.text} ({largest.time})."
             )
 
