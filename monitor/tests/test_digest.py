@@ -149,6 +149,46 @@ def test_a_single_position_reads_as_one_position_with_its_own_time(cfg_with_rate
     assert invented_numbers(text, allowed_numbers(facts)) == []
 
 
+def test_a_configured_position_with_no_value_is_named_not_dropped(cfg_with_rates, seeded):
+    """A position that was never priced is not a zero and not a smaller count."""
+    cfg_with_rates.venues = [
+        {"kind": "lp", "token_id": 4392016},
+        {"kind": "lp", "token_id": 4391533},
+    ]
+    with Store(cfg_with_rates.db_path) as store:
+        store.record_snapshot(
+            "lp:0xpool:4392016", "value_usd", 300.0, "USD", "2026-11-20T00:00:00Z"
+        )
+
+    facts = collect_facts(cfg_with_rates, seeded)
+    count = next(f for f in facts if f.kind == "lp_count")
+    assert (count.text, count.value) == ("1", 1.0)
+
+    text = templated_summary(cfg_with_rates, facts, gaps=[])
+    assert "1 configured lp position (#4391533) has no stored value." in text
+    # The count it prints is the count it has, and the id it names is a fact.
+    assert invented_numbers(text, allowed_numbers(facts)) == []
+
+
+def test_several_unpriced_positions_are_named_together(cfg_with_rates, seeded):
+    cfg_with_rates.venues = [
+        {"kind": "lp", "token_id": 4392016},
+        {"kind": "lp", "token_id": 4391533},
+        {"kind": "lp", "token_id": 4607449},
+    ]
+    with Store(cfg_with_rates.db_path) as store:
+        store.record_snapshot(
+            "lp:0xpool:4392016", "value_usd", 300.0, "USD", "2026-11-20T00:00:00Z"
+        )
+
+    facts = collect_facts(cfg_with_rates, seeded)
+    text = templated_summary(cfg_with_rates, facts, gaps=[])
+    assert (
+        "2 configured lp positions (#4391533, #4607449) have no stored value." in text
+    )
+    assert invented_numbers(text, allowed_numbers(facts)) == []
+
+
 def test_the_model_payload_omits_the_time_a_figure_does_not_have(cfg_with_rates, seeded, monkeypatch):
     """The count has no single read, so the snapshot the model sees says no read_at for it."""
     with Store(cfg_with_rates.db_path) as store:

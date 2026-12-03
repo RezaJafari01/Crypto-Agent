@@ -94,8 +94,10 @@ def collect_facts(cfg: Config, store: Store) -> list[Fact]:
         " ORDER BY s.value DESC"
     )
     positions: list[Fact] = []
+    valued_ids: set[str] = set()
     for row in rows:
         token_id = row["source"].rsplit(":", 1)[-1]
+        valued_ids.add(token_id)
         positions.append(
             Fact("position", f"lp #{token_id}", _money(float(row["value"])),
                  float(row["value"]), "USD", row["time"])
@@ -121,6 +123,31 @@ def collect_facts(cfg: Config, store: Store) -> list[Fact]:
         )
         facts.append(
             Fact("lp_largest", "largest lp position", largest.text, largest.value, "USD", largest.time)
+        )
+
+    # A position the config names but the store has no value for is a different
+    # thing from a small one: leaving it out of the count and the sum silently
+    # makes both look complete. It is named instead, and the figure is its own
+    # fact so the template prints no number it cannot back.
+    unvalued = [
+        str(venue["token_id"])
+        for venue in cfg.venues
+        if str(venue.get("kind", "")).lower() == "lp"
+        and venue.get("token_id")
+        and str(venue["token_id"]) not in valued_ids
+    ]
+    if unvalued:
+        names = ", ".join(f"#{token_id}" for token_id in unvalued)
+        if len(unvalued) == 1:
+            clause = f"1 configured lp position ({names}) has no stored value"
+        else:
+            clause = (
+                f"{len(unvalued)} configured lp positions ({names})"
+                " have no stored value"
+            )
+        facts.append(
+            Fact("lp_missing", "configured lp positions without a stored value",
+                 clause, float(len(unvalued)), "COUNT")
         )
 
     for venue in cfg.yield_venues:
@@ -182,6 +209,12 @@ def templated_summary(cfg: Config, facts: list[Fact], gaps: list[str]) -> str:
                 f"{count.text} lp positions hold {combined.text} in total ({fresh}),"
                 f" the largest at {largest.text} ({largest.time})."
             )
+
+    # Said after the count, so a total that covers fewer positions than the
+    # config names is never read as the whole position set.
+    missing = _fact("lp_missing", facts)
+    if missing is not None:
+        sentences.append(f"{missing.text}.")
 
     yields = [f for f in facts if f.kind == "yield"]
     bill = _fact("tbill", facts)
