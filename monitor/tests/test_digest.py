@@ -104,9 +104,11 @@ def test_the_templates_counts_and_labels_are_facts_of_their_own(cfg_with_rates, 
     facts = collect_facts(cfg_with_rates, seeded)
     count = next(f for f in facts if f.kind == "lp_count")
     combined = next(f for f in facts if f.kind == "lp_total")
+    largest = next(f for f in facts if f.kind == "lp_largest")
     assert (count.text, count.value) == ("2", 2.0)
     assert (combined.text, combined.value) == ("$400.00", 400.0)
-    assert count.time == combined.time == next(f for f in facts if f.kind == "position").time
+    assert (largest.text, largest.value) == ("$300.00", 300.0)
+    assert count.time == combined.time == largest.time
 
     allowed = allowed_numbers(facts)
     assert invented_numbers("2 lp positions hold $400.00 in total.", allowed) == []
@@ -114,6 +116,23 @@ def test_the_templates_counts_and_labels_are_facts_of_their_own(cfg_with_rates, 
     # a count the rows do not support is still an invention.
     assert invented_numbers("4 lp positions hold $400.00.", allowed) == ["4"]
     assert invented_numbers("The 3-month t-bill pays 4.22%.", allowed) == []
+
+
+def test_the_model_may_repeat_every_figure_the_template_prints(cfg_with_rates, seeded, monkeypatch):
+    """The assurance behind the guardrail: the template is all facts, so echoing it passes."""
+    with Store(cfg_with_rates.db_path) as store:
+        stamp = utc_now()
+        store.record_snapshot("lp:1", "value_usd", 300.0, "USD", stamp)
+        store.record_snapshot("lp:2", "value_usd", 100.0, "USD", stamp)
+        store.record_snapshot("bsc_gas", "cost_usd", 0.0039, "USD", stamp)
+        facts = collect_facts(cfg_with_rates, store)
+
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    template = templated_summary(cfg_with_rates, facts, gaps=[])
+    monkeypatch.setattr("monitor.digest._ask", lambda cfg, payload, correction="": template)
+    text, how, note = summary(cfg_with_rates, facts, [], [])
+    assert (text, how, note) == (template, "ai", "")
+    assert "$400.00" in text and "$0.0039" in text and "3-month" in text
 
 
 def test_the_held_alert_count_is_a_fact_not_a_loose_number(cfg_with_rates, seeded, monkeypatch):
