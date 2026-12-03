@@ -16,6 +16,16 @@ from .fetch.lp import LPFetchError, Position, apply_prices, fetch_positions
 from .fetch.poolstats import SOURCE as POOL_SOURCE
 from .fetch.poolstats import PoolStats, PoolStatsError, fetch_pool_stats
 from .fetch.prices import PriceFetchError, fetch_prices
+from .fetch.yields import (
+    SOURCE as YIELD_SOURCE,
+    TB_SOURCE,
+    YieldFetchError,
+    backfill as backfill_yields,
+    fetch_tbill,
+    fetch_yields,
+    stored_reads,
+    stored_tbill,
+)
 from .notify import Notifier, NotifyError
 from .rules import (
     RULE_BALANCE,
@@ -24,8 +34,13 @@ from .rules import (
     RULE_RANGE,
     apr_status,
     compact_usd,
+    daily_series,
     evaluate,
+    pool_price_status,
     portfolio_baseline,
+    tvl_status,
+    watchlist_status,
+    yield_events,
 )
 from .store import Store, iso, parse_iso, utc_now
 
@@ -171,7 +186,45 @@ def cmd_once(cfg: Config) -> int:
         elif positions:
             print("portfolio   lp read, but no wallet total this run, so no total")
 
-        events, armed = evaluate(cfg, store, quotes, portfolio, positions, pool_stats)
+        # -- yields ---------------------------------------------------------
+        # A daily series, so it is read four times a day at most; the rest of the
+        # polls reuse what is stored. Silence here means no venue is configured.
+        yield_reads = {}
+        tbill = None
+        if cfg.yield_venues:
+            try:
+                yield_reads, yield_issues = fetch_yields(store, cfg)
+                store.mark_success(YIELD_SOURCE)
+                for read in yield_reads.values():
+                    kind = "held" if read.held else "benchmark"
+                    print(
+                        f"yields      {read.name:<18}{read.apy * 100:>6,.2f}%  "
+                        f"tvl {compact_usd(read.tvl_usd):>10}  {read.observed_at}  ({kind})"
+                    )
+                for issue in yield_issues:
+                    print(f"  unavailable {issue}")
+                if yield_issues:
+                    gaps.append("yields")
+            except YieldFetchError as exc:
+                failures = store.mark_failure(YIELD_SOURCE, str(exc))
+                print(
+                    f"yields      unavailable as of {utc_now()} ({exc})"
+                    f" [{failures} in a row]"
+                )
+                gaps.append("yields")
+
+            rate, bill_stamp = fetch_tbill(store, cfg)
+            if rate is None:
+                print(f"t-bill      unavailable as of {utc_now()} ({bill_stamp})")
+                gaps.append("t-bill")
+            else:
+                tbill = (rate, bill_stamp or "")
+                store.mark_success(f"{TB_SOURCE}:DTB3")
+                print(f"t-bill      {rate * 100:,.2f}%  ({bill_stamp})")
+
+        events, armed = evaluate(
+            cfg, store, quotes, portfolio, positions, pool_stats, yield_reads, tbill
+        )
 
         notifier = Notifier(cfg, store)
         results = notifier.deliver(events)
@@ -394,6 +447,10 @@ def cmd_status(cfg: Config) -> int:
         _print_positions(cfg, store)
 
         print()
+        print("yields (DefiLlama, annualised)")
+        _print_yields(cfg, store)
+
+        print()
         print("rules")
         armed = _armed_report(cfg, store, bool(prices))
         for state in armed:
@@ -526,7 +583,53 @@ def _armed_report(cfg: Config, store: Store, prices_ok: bool):
         report.append(Armed(RULE_RANGE, True))
 
     report.append(apr_status(cfg, store))
+    report.append(tvl_status(cfg, store))
+    report.append(pool_price_status(cfg, store))
+    report.append(watchlist_status(cfg, store))
+    _, rate_states = yield_events(
+        cfg, store, stored_reads(cfg, store), stored_tbill(store)
+    )
+    report.extend(rate_states)
     return report
+
+
+def _print_yields(cfg: Config, store: Store) -> None:
+    """Each venue's rate with the history that gives it meaning, then the bill."""
+    if not cfg.yield_venues:
+        print("  no yield venue in config.yaml")
+        return
+    reads = stored_reads(cfg, store)
+    if not reads:
+        print(f"  unavailable as of {utc_now()} — no venue rate has been read yet")
+        return
+
+    at_now = utc_now()
+    for venue in cfg.yield_venues:
+        read = reads.get(venue.name)
+        if read is None:
+            print(f"  {venue.name:<14} unavailable as of {utc_now()}")
+            continue
+        month = daily_series(store, f"yields:{venue.name}", "apy", 30, at_now)
+        week = daily_series(store, f"yields:{venue.name}", "apy", 7, at_now)
+        average = (
+            f"30d avg {sum(month.values()) / len(month) * 100:>5,.2f}%"
+            if month else "30d avg unavailable"
+        )
+        trend = (
+            f"7d {(read.apy - week[sorted(week)[0]]) * 100:>+5,.2f} pts"
+            if week else "7d unavailable"
+        )
+        kind = "held" if venue.held else "benchmark"
+        print(
+            f"  {venue.name:<18}{read.apy * 100:>6,.2f}%  {average}  {trend}  "
+            f"tvl {compact_usd(read.tvl_usd):>10}  {read.observed_at}  ({kind})"
+        )
+
+    tbill = stored_tbill(store)
+    if tbill is None:
+        print(f"  {'t-bill':<14} unavailable as of {utc_now()} — no bill value stored yet")
+    else:
+        print(f"  {'t-bill':<18}{tbill[0] * 100:>6,.2f}%  FRED DTB3, {tbill[1]}")
 
 
 def _env(name: str) -> str:
@@ -576,6 +679,21 @@ def _digest_text(rows: list, limit: int = 3500) -> str:
     omitted = len(rows) - len(blocks)
     tail = f"({omitted} older held alert(s) not shown)" if omitted else ""
     return "\n\n".join([head, *blocks, tail] if tail else [head, *blocks])
+
+
+# ------------------------------------------------------------- backfill
+def cmd_backfill(cfg: Config, days: int) -> int:
+    """Load rate history so the averages and trends work on the first run."""
+    written, bills, issues = backfill_yields(cfg, days)
+    print(
+        f"backfill        {written} venue row(s) and {bills} t-bill row(s)"
+        f" for the last {days} days"
+    )
+    for issue in issues:
+        print(f"  unavailable {issue}")
+    if issues and not written:
+        return 1
+    return 0
 
 
 # ---------------------------------------------------------- test-alert
@@ -679,6 +797,12 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("once", help="fetch, evaluate, alert if needed, store a snapshot")
     sub.add_parser("status", help="last success per source, current values, rules armed")
     sub.add_parser("digest", help="send the alerts held by quiet hours or the hourly cap")
+    backfill_parser = sub.add_parser(
+        "backfill", help="load rate history so averages and trends work now"
+    )
+    backfill_parser.add_argument(
+        "--days", type=int, default=90, help="days of history to load (default 90)"
+    )
     sub.add_parser("test-alert", help="send one fake critical alert to the chat")
     sub.add_parser("check-keys", help="confirm the program is read-only")
     args = parser.parse_args(argv)
@@ -709,6 +833,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_status(cfg)
     if args.command == "digest":
         return cmd_digest(cfg)
+    if args.command == "backfill":
+        return cmd_backfill(cfg, args.days)
     if args.command == "test-alert":
         return cmd_test_alert(cfg)
     if args.command == "check-keys":

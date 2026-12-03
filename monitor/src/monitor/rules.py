@@ -1,6 +1,7 @@
-"""Five rules, no more: stablecoin off-peg, 24h portfolio move, failing balance
-fetch, an LP position crossing its range boundary, and a pool's fee apr
-collapsing under a position.
+"""Eight rules, no more: stablecoin off-peg, 24h portfolio move, failing balance
+fetch, an LP position crossing its range boundary, a pool's fee apr collapsing
+under a position, a pool's tvl dropping, a pool's own price drifting from the
+market spot price, and a watchlist price level crossing.
 
 Each event explains what changed, the number with its source and timestamp, and
 what it might mean. No advice, no predictions.
@@ -16,6 +17,7 @@ from .config import Config
 from .fetch.lp import Position
 from .fetch.poolstats import SOURCE as POOL_SOURCE, PoolStats
 from .fetch.prices import Quote
+from .fetch.yields import TB_SOURCE, YieldRead
 from .store import Store, iso, parse_iso, utc_now
 
 RULE_DEPEG = "stablecoin_depeg"
@@ -23,9 +25,22 @@ RULE_PORTFOLIO = "portfolio_move_24h"
 RULE_BALANCE = "balance_fetch_failed"
 RULE_RANGE = "lp_range"
 RULE_APR = "lp_fee_apr_collapse"
+RULE_TVL = "pool_tvl_drop_24h"
+RULE_POOL_PRICE = "pool_price_deviation"
+RULE_WATCHLIST = "watchlist_level"
+RULE_YIELD_DROP = "yield_drop_30d"
+RULE_YIELD_SUSPICIOUS = "yield_suspicious_apy"
+RULE_BETTER_VENUE = "better_venue_7d"
+RULE_BELOW_TBILL = "yield_below_tbill"
+
+YIELD_AVG_DAYS = 30          # the window a venue's own average comes from
+YIELD_AVG_MIN_DAYS = 20      # daily reads before that average means anything
+YIELD_TREND_DAYS = 7         # "for seven straight days"
+SUSPICIOUS_BUCKET = 0.05     # re-alert on a stablecoin rate only on a 5-point step
 
 PEG_BUCKET = 0.005      # re-alert only when the deviation worsens by 0.5%
 PORTFOLIO_TOLERANCE = timedelta(hours=2)   # how far the "24h ago" sample may drift
+TVL_TOLERANCE = timedelta(hours=2)         # same, for a pool's 24h-ago tvl
 
 APR_BASELINE_DAYS = 7          # window the pool's own fee apr baseline comes from
 APR_MIN_BASELINE_READS = 24    # ~6h at 15-min polling before the baseline means anything
@@ -275,6 +290,484 @@ def _range_events(cfg: Config, positions: list[Position]) -> list[Event]:
     return events
 
 
+def _pool_health_events(
+    cfg: Config,
+    store: Store,
+    quotes: list[Quote],
+    positions: list[Position],
+    pool_stats: dict[str, PoolStats] | None,
+) -> tuple[list[Event], list[Armed]]:
+    """Two pool-health rules, both judged from fresh figures against stored history.
+
+    tvl: a pool one of the positions sits in losing a quarter of its size in a
+    day. `pool_price`: the pool's own price (its tick, i.e. what the position's
+    tokens are actually worth while they sit in it) against the market spot
+    price this run quotes. That is the on-chain price side of the spec's
+    "oracle versus spot" check for a venue that publishes no oracle feed; a
+    lending venue, once configured, would have its protocol oracle read instead.
+    Compared only while the position is in range: an out-of-range pool has
+    stopped tracking spot by definition, so a gap there says nothing.
+    """
+    rule_tvl, rule_price = RULE_TVL, RULE_POOL_PRICE
+    if not positions:
+        reason = "no lp position state this run"
+        return [], [Armed(rule_tvl, False, reason), Armed(rule_price, False, reason)]
+
+    th = cfg.thresholds
+    at_now = utc_now()
+    by_pool: dict[str, Position] = {}
+    for pos in positions:
+        by_pool.setdefault(pos.pool.lower(), pos)
+
+    events: list[Event] = []
+
+    # -- tvl drop ---------------------------------------------------------
+    cutoff = iso(parse_iso(at_now) - timedelta(hours=24))
+    compared = 0
+    waiting: list[str] = []
+    for pool, pos in by_pool.items():
+        fresh = (pool_stats or {}).get(pool)
+        if fresh is None:
+            waiting.append(f"{pos.pair}: no fresh tvl")
+            continue
+        row = store.snapshot_at_or_before("tvl_usd", cutoff, source=f"pools:{pool}")
+        if row is None:
+            waiting.append(f"{pos.pair}: needs 24h of pool tvl history")
+            continue
+        drift = parse_iso(at_now) - parse_iso(row["time"])
+        if drift > timedelta(hours=24) + TVL_TOLERANCE:
+            waiting.append(
+                f"{pos.pair}: nearest older tvl is {drift.total_seconds() / 3600:.1f}h old"
+            )
+            continue
+        then = float(row["value"])
+        if then <= 0:
+            waiting.append(f"{pos.pair}: the 24h-ago tvl is zero")
+            continue
+        compared += 1
+        drop = (then - fresh.tvl_usd) / then
+        if drop < th.tvl_drop_24h:
+            continue
+        fingerprint = f"pool_tvl:{pool}:{int(drop / 0.05)}"
+        if _seen_recently(store, fingerprint, th.cooldown_minutes):
+            continue
+        events.append(
+            Event(
+                rule=rule_tvl,
+                severity="critical",
+                fingerprint=fingerprint,
+                message=(
+                    f"{pos.pair} pool tvl fell {drop * 100:,.1f}% in 24h\n"
+                    f"{compact_usd(then)} -> {compact_usd(fresh.tvl_usd)} "
+                    f"(pool {pool}, read {at_now}; the older read is {row['time']})\n"
+                    f"The pool holds LP #{pos.token_id}. Liquidity leaves when holders "
+                    f"exit, but also when one token's price falls, and this number looks "
+                    f"the same either way. Check the pool before reading it as an exit."
+                ),
+            )
+        )
+    tvl_state = Armed(rule_tvl, bool(compared), "; ".join(waiting) if not compared else "")
+
+    # -- pool price versus market spot -----------------------------------
+    by_symbol = {q.symbol: q for q in quotes}
+    checked = 0
+    unvalued: list[str] = []
+    for pool, pos in by_pool.items():
+        # An out-of-range pool stops attracting arbitrage at its band edge, so its
+        # price lagging spot is the expected state, not a finding.
+        if not pos.in_range:
+            unvalued.append(f"{pos.pair}: out of range, so its price is not tracking spot")
+            continue
+        token0 = cfg.token(pos.symbol0 or "")
+        token1 = cfg.token(pos.symbol1 or "")
+        quote0 = by_symbol.get(pos.symbol0 or "")
+        quote1 = by_symbol.get(pos.symbol1 or "")
+        if not (token0 and token1 and quote0 and quote1) or quote0.price <= 0:
+            unvalued.append(f"{pos.pair}: needs both token prices")
+            continue
+        # token1 units for one token0, decimals included; the pool's mid price.
+        implied = (1.0001 ** pos.tick) * 10 ** (token0.decimals - token1.decimals)
+        implied_usd = implied * quote1.price
+        checked += 1
+        deviation = (implied_usd - quote0.price) / quote0.price
+        if abs(deviation) < th.oracle_deviation:
+            continue
+        fingerprint = f"pool_price:{pool}:{int(abs(deviation) / th.oracle_deviation)}"
+        if _seen_recently(store, fingerprint, th.cooldown_minutes):
+            continue
+        events.append(
+            Event(
+                rule=rule_price,
+                severity="critical",
+                fingerprint=fingerprint,
+                message=(
+                    f"{pos.pair} pool price is {abs(deviation) * 100:,.1f}% away from the"
+                    f" market spot\n"
+                    f"Pool implies {_money(implied_usd)} per {pos.symbol0} at tick {pos.tick};"
+                    f" spot is {_money(quote0.price)} ({quote0.source}, "
+                    f"{quote0.observed_at}), read {at_now}.\n"
+                    f"The pool price is what the position's tokens are worth while they sit "
+                    f"in it. A gap this size usually means thin liquidity or a price that "
+                    f"has not caught up, not free money."
+                ),
+            )
+        )
+    price_state = Armed(rule_price, bool(checked), "; ".join(unvalued) if not checked else "")
+    return events, [tvl_state, price_state]
+
+
+def _watchlist_events(
+    cfg: Config, store: Store, quotes: list[Quote]
+) -> tuple[list[Event], Armed]:
+    """A user-set level, crossed since the previous price read.
+
+    The previous stored price is the state, so the first read after a level is
+    added only seeds it: nothing has crossed yet. A price that jumped over the
+    level while the monitor was not running still counts, which is the point of
+    a level rather than a threshold on the current value.
+    """
+    rule = RULE_WATCHLIST
+    if not cfg.watchlist:
+        return [], Armed(rule, False, "no watchlist entry in config.yaml")
+    if not quotes:
+        return [], Armed(rule, False, "no price source this run")
+
+    by_symbol = {q.symbol: q for q in quotes}
+    source = str(cfg.price_source.get("name") or "defillama")
+    events: list[Event] = []
+    checked = 0
+    waiting: list[str] = []
+    for entry in cfg.watchlist:
+        symbol = str(entry["symbol"]).upper()
+        quote = by_symbol.get(symbol)
+        if quote is None:
+            waiting.append(f"{symbol}: no price this run")
+            continue
+        prev = store.conn.execute(
+            "SELECT time, value FROM snapshots"
+            " WHERE source=? AND key=? AND time<? ORDER BY time DESC LIMIT 1",
+            (source, symbol, quote.observed_at),
+        ).fetchone()
+        if prev is None:
+            waiting.append(f"{symbol}: needs a previous price read")
+            continue
+        checked += 1
+        for direction in ("above", "below"):
+            level = entry.get(direction)
+            if level is None:
+                continue
+            crossed = (
+                prev["value"] < level <= quote.price if direction == "above"
+                else prev["value"] > level >= quote.price
+            )
+            if not crossed:
+                continue
+            fingerprint = f"watchlist:{symbol}:{direction}:{level:g}"
+            if _seen_recently(store, fingerprint, cfg.thresholds.cooldown_minutes):
+                continue
+            events.append(
+                Event(
+                    rule=rule,
+                    severity="digest",
+                    fingerprint=fingerprint,
+                    message=(
+                        f"{symbol} crossed {direction} ${level:,.2f}\n"
+                        f"${quote.price:,.2f} at {quote.observed_at} ({quote.source}),"
+                        f" from ${prev['value']:,.2f} at {prev['time']}\n"
+                        f"This is a level you set yourself. Nothing about the wallet or the "
+                        f"lp positions changed with it."
+                    ),
+                )
+            )
+    return events, Armed(rule, bool(checked), "; ".join(waiting) if not checked else "")
+
+
+def watchlist_status(cfg: Config, store: Store) -> Armed:
+    """Whether a watchlist rule has a stored price to compare against, for status."""
+    rule = RULE_WATCHLIST
+    if not cfg.watchlist:
+        return Armed(rule, False, "no watchlist entry in config.yaml")
+    source = str(cfg.price_source.get("name") or "defillama")
+    missing = [
+        str(entry["symbol"])
+        for entry in cfg.watchlist
+        if store.latest_snapshot(str(entry["symbol"]), source=source) is None
+    ]
+    if missing:
+        return Armed(rule, False, f"no stored price yet for {', '.join(missing)}")
+    return Armed(rule, True)
+
+
+def tvl_status(cfg: Config, store: Store) -> Armed:
+    """Whether any pool has a 24h-old tvl to compare this run's figure with."""
+    rule = RULE_TVL
+    if not [v for v in cfg.venues if str(v.get("kind", "")).lower() == "lp"]:
+        return Armed(rule, False, "no lp venue in config.yaml")
+    at_now = utc_now()
+    cutoff = iso(parse_iso(at_now) - timedelta(hours=24))
+    sources = [
+        row["source"]
+        for row in store.conn.execute(
+            "SELECT DISTINCT source FROM snapshots"
+            " WHERE source LIKE 'pools:%' AND key='tvl_usd'"
+        )
+    ]
+    if not sources:
+        return Armed(rule, False, "no pool tvl stored yet")
+    for source in sources:
+        row = store.snapshot_at_or_before("tvl_usd", cutoff, source=source)
+        if row is None:
+            continue
+        if parse_iso(at_now) - parse_iso(row["time"]) <= timedelta(hours=24) + TVL_TOLERANCE:
+            return Armed(rule, True)
+    return Armed(rule, False, "needs 24h of pool tvl history to compare")
+
+
+def pool_price_status(cfg: Config, store: Store) -> Armed:
+    """Whether the pieces a pool-price comparison needs have ever been stored."""
+    rule = RULE_POOL_PRICE
+    if not [v for v in cfg.venues if str(v.get("kind", "")).lower() == "lp"]:
+        return Armed(rule, False, "no lp venue in config.yaml")
+    tick = store.conn.execute(
+        "SELECT 1 FROM snapshots WHERE source LIKE 'lp:%' AND key='tick' LIMIT 1"
+    ).fetchone()
+    if tick is None:
+        return Armed(rule, False, "no lp position read yet")
+    source = str(cfg.price_source.get("name") or "defillama")
+    price = store.conn.execute(
+        "SELECT 1 FROM snapshots WHERE source=? LIMIT 1", (source,)
+    ).fetchone()
+    if price is None:
+        return Armed(rule, False, "no price stored yet")
+    return Armed(rule, True)
+
+
+def daily_series(store: Store, source: str, key: str, days: int, at_now: str) -> dict[str, float]:
+    """One value per calendar day, latest row winning, oldest day first by key."""
+    since = iso(parse_iso(at_now) - timedelta(days=days))
+    rows = store.conn.execute(
+        "SELECT time, value FROM snapshots WHERE source=? AND key=? AND time>=? ORDER BY time",
+        (source, key, since),
+    )
+    by_day: dict[str, float] = {}
+    for row in rows:
+        by_day[row["time"][:10]] = float(row["value"])
+    return by_day
+
+
+def _mean(values: list[float]) -> float:
+    return sum(values) / len(values)
+
+
+def yield_events(
+    cfg: Config,
+    store: Store,
+    reads: dict[str, YieldRead],
+    tbill: tuple[float, str] | None,
+) -> tuple[list[Event], list[Armed]]:
+    """Four yield rules, all digest tier, all judged from stored daily series.
+
+    A rate is only compared with a history that exists: no read is judged
+    against a month the program did not see, and no rate is compared with a
+    venue the config does not name.
+    """
+    th = cfg.thresholds
+    at_now = utc_now()
+    events: list[Event] = []
+    if not reads:
+        # Nothing stored, or nothing configured: say which, and arm none of them.
+        reason = (
+            "no yield venue in config.yaml" if not cfg.yield_venues
+            else "no venue rate read yet"
+        )
+        return [], [
+            Armed(rule, False, reason)
+            for rule in (
+                RULE_YIELD_DROP, RULE_YIELD_SUSPICIOUS, RULE_BETTER_VENUE, RULE_BELOW_TBILL
+            )
+        ]
+    drop_waiting: list[str] = []
+    dropped = 0
+    # The collapse rule is about a rate being paid on money that is actually
+    # there; a benchmark moving is what the panel is for, not an alert.
+    if not any(read.held for read in reads.values()):
+        drop_waiting.append("no yield venue marked as held in config.yaml")
+
+    for read in reads.values():
+        series = daily_series(store, f"yields:{read.name}", "apy", YIELD_AVG_DAYS, at_now)
+        if len(series) < YIELD_AVG_MIN_DAYS:
+            if read.held:
+                drop_waiting.append(
+                    f"{read.name}: {len(series)} day(s) stored, needs {YIELD_AVG_MIN_DAYS}"
+                )
+        else:
+            if read.held:
+                dropped += 1
+            average = _mean(list(series.values()))
+            gap = average - read.apy
+            if read.held and gap >= th.yield_drop_points:
+                fingerprint = f"yield_drop:{read.name}:{int(gap / th.yield_drop_points)}"
+                if not _seen_recently(store, fingerprint, th.cooldown_minutes):
+                    events.append(
+                        Event(
+                            rule=RULE_YIELD_DROP,
+                            severity="digest",
+                            fingerprint=fingerprint,
+                            message=(
+                                f"{read.name} apy fell to {_pct(read.apy)} from its 30-day"
+                                f" average of {_pct(average)}\n"
+                                f"Read {read.observed_at} from DefiLlama; {len(series)} daily"
+                                f" reads compared, tvl {compact_usd(read.tvl_usd)}.\n"
+                                f"A supply rate this far below its own month is usually the"
+                                f" market repricing, not a one-day print. The rate is paid on"
+                                f" what is deposited, so it says nothing about the token's price."
+                            ),
+                        )
+                    )
+
+        # Independent of history: a stablecoin rate this high is a risk signal.
+        if read.stable and read.apy >= th.yield_suspicious_apy:
+            fingerprint = f"suspicious:{read.name}:{int(read.apy / SUSPICIOUS_BUCKET)}"
+            if not _seen_recently(store, fingerprint, th.cooldown_minutes):
+                events.append(
+                    Event(
+                        rule=RULE_YIELD_SUSPICIOUS,
+                        severity="digest",
+                        fingerprint=fingerprint,
+                        message=(
+                            f"{read.name} quotes {_pct(read.apy)} on a stablecoin\n"
+                            f"Read {read.observed_at} from DefiLlama, tvl"
+                            f" {compact_usd(read.tvl_usd)}. That is above the"
+                            f" {_pct(th.yield_suspicious_apy, 0)} line where a stablecoin"
+                            f" rate stops looking like ordinary yield.\n"
+                            f"A yield this high on something meant to be worth $1 is a risk"
+                            f" signal: what the venue does with the deposit is the thing to"
+                            f" read, not the size of the number."
+                        ),
+                    )
+                )
+
+    # -- a benchmark beating a venue you are in ---------------------------
+    held = [read for read in reads.values() if read.held]
+    alternatives = [read for read in reads.values() if not read.held]
+    better_waiting: list[str] = []
+    compared_pairs = 0
+    if not held:
+        better_waiting.append("no yield venue marked as held in config.yaml")
+    elif not alternatives:
+        better_waiting.append("no watch-only venue to compare against")
+    else:
+        for mine in held:
+            mine_daily = daily_series(
+                store, f"yields:{mine.name}", "apy", YIELD_TREND_DAYS + 2, at_now
+            )
+            for alt in alternatives:
+                alt_daily = daily_series(
+                    store, f"yields:{alt.name}", "apy", YIELD_TREND_DAYS + 2, at_now
+                )
+                common = sorted(set(mine_daily) & set(alt_daily))[-YIELD_TREND_DAYS:]
+                if len(common) < YIELD_TREND_DAYS:
+                    better_waiting.append(f"{mine.name} vs {alt.name}: {len(common)} common day(s)")
+                    continue
+                compared_pairs += 1
+                if not all(
+                    alt_daily[day] - mine_daily[day] > th.better_venue_points for day in common
+                ):
+                    continue
+                fingerprint = f"better_venue:{alt.name}:{mine.name}"
+                if _seen_recently(store, fingerprint, th.cooldown_minutes):
+                    continue
+                gap_points = _mean(
+                    [alt_daily[day] - mine_daily[day] for day in common]
+                ) * 100
+                events.append(
+                    Event(
+                        rule=RULE_BETTER_VENUE,
+                        severity="digest",
+                        fingerprint=fingerprint,
+                        message=(
+                            f"{alt.name} has paid more than {mine.name} for"
+                            f" {YIELD_TREND_DAYS} days running\n"
+                            f"{_pct(alt.apy)} against {_pct(mine.apy)}, a mean gap of"
+                            f" {gap_points:,.2f} points over those days (DefiLlama, read"
+                            f" {alt.observed_at}).\n"
+                            f"Seven straight days is where a gap is a rate difference"
+                            f" rather than one print. Neither figure is adjusted for what"
+                            f" the venue does with the deposit."
+                        ),
+                    )
+                )
+
+    # -- a stablecoin venue paying less than the bill ----------------------
+    bill_waiting: list[str] = []
+    held_stable = [read for read in held if read.stable]
+    bill_checked = 0
+    if not held_stable:
+        bill_waiting.append("no stablecoin venue marked as held")
+    elif tbill is None:
+        bill_waiting.append("t-bill unavailable this run")
+    else:
+        series = {
+            read.name: daily_series(
+                store, f"yields:{read.name}", "apy", th.tbill_days + 2, at_now
+            )
+            for read in held_stable
+        }
+        bill = daily_series(
+            store, f"{TB_SOURCE}:DTB3", "tbill_3m", th.tbill_days + 2, at_now
+        )
+        common = sorted(
+            set(bill).intersection(*[set(days) for days in series.values()])
+        )[-th.tbill_days:]
+        if len(common) < th.tbill_days:
+            bill_waiting.append(
+                f"needs {th.tbill_days} days of both series, has {len(common)}"
+            )
+        else:
+            bill_checked = 1
+            blended = {day: _mean([days[day] for days in series.values()]) for day in common}
+            if all(blended[day] < bill[day] for day in common):
+                fingerprint = "below_tbill"
+                if not _seen_recently(store, fingerprint, th.cooldown_minutes):
+                    names = ", ".join(sorted(series))
+                    events.append(
+                        Event(
+                            rule=RULE_BELOW_TBILL,
+                            severity="digest",
+                            fingerprint=fingerprint,
+                            message=(
+                                f"{names} averaged {_pct(_mean(list(blended.values())))} for"
+                                f" {th.tbill_days} days; the 3-month bill paid"
+                                f" {_pct(_mean([bill[day] for day in common]))}\n"
+                                f"Equal-weight mean of the venues you marked as held, daily"
+                                f" reads from DefiLlama; the bill is FRED DTB3, last read"
+                                f" {tbill[1]}.\n"
+                                f"The bill is the reference with no protocol exposure, so"
+                                f" this gap is what the extra exposure has been paying."
+                            ),
+                        )
+                    )
+
+    return events, [
+        Armed(RULE_YIELD_DROP, bool(dropped), "; ".join(drop_waiting) if not dropped else ""),
+        Armed(
+            RULE_YIELD_SUSPICIOUS,
+            bool(reads),
+            "" if reads else "no venue rate stored yet",
+        ),
+        Armed(
+            RULE_BETTER_VENUE,
+            bool(compared_pairs),
+            "; ".join(better_waiting) if not compared_pairs else "",
+        ),
+        Armed(
+            RULE_BELOW_TBILL,
+            bool(bill_checked),
+            "; ".join(bill_waiting),
+        ),
+    ]
+
+
 def _pool_history(store: Store, pool: str, key: str, at_now: str) -> list[float]:
     """A pool's stored reads for one figure, oldest first, inside the baseline window."""
     since = iso(parse_iso(at_now) - timedelta(days=APR_BASELINE_DAYS))
@@ -435,6 +928,8 @@ def evaluate(
     portfolio: tuple[float, str] | None,
     positions: list[Position] | tuple[()] = (),
     pool_stats: dict[str, PoolStats] | None = None,
+    yield_reads: dict[str, YieldRead] | None = None,
+    tbill: tuple[float, str] | None = None,
 ) -> tuple[list[Event], list[Armed]]:
     events: list[Event] = []
 
@@ -457,4 +952,18 @@ def evaluate(
     apr_events, apr_state = _apr_events(cfg, store, list(positions), pool_stats)
     events.extend(apr_events)
 
-    return events, [depeg_state, portfolio_state, balance_state, range_state, apr_state]
+    health_events, health_states = _pool_health_events(
+        cfg, store, quotes, list(positions), pool_stats
+    )
+    events.extend(health_events)
+
+    watch_events, watch_state = _watchlist_events(cfg, store, quotes)
+    events.extend(watch_events)
+
+    rate_events, rate_states = yield_events(cfg, store, yield_reads or {}, tbill)
+    events.extend(rate_events)
+
+    return events, [
+        depeg_state, portfolio_state, balance_state, range_state, apr_state,
+        *health_states, watch_state, *rate_states,
+    ]
