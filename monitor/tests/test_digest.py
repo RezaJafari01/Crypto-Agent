@@ -1,0 +1,164 @@
+"""The digest: template from stored rows, model on top, guardrail between them.
+
+The pattern the spec asks for, tested directly: a reply that invents a number is
+rejected and asked for once more, and the templated summary goes out if the model
+cannot behave or cannot be reached.
+"""
+
+from __future__ import annotations
+
+import re
+
+import pytest
+
+from monitor.config import YieldVenue
+from monitor.digest import (
+    FOOTER,
+    Fact,
+    ModelUnavailable,
+    allowed_numbers,
+    collect_facts,
+    compose,
+    invented_numbers,
+    numbers_in,
+    summary,
+    templated_summary,
+    weekly_review,
+)
+from monitor.notify import Notifier
+from monitor.rules import Event
+from monitor.store import Store, iso, parse_iso, utc_now
+
+
+@pytest.fixture
+def cfg_with_rates(cfg):
+    cfg.yield_venues = [YieldVenue(name="aave_v3_usdc", pool_id="pool-1", stable=True)]
+    cfg.gas = {"chain": "bsc", "gas_units": 150_000, "amount_usd": 600}
+    return cfg
+
+
+@pytest.fixture
+def seeded(cfg_with_rates):
+    """Three stored values, nothing else: the snapshot the spec's check 6 wants."""
+    with Store(cfg_with_rates.db_path) as store:
+        stamp = utc_now()
+        store.record_snapshot("portfolio", "total_value_usd", 611.87, "USD", stamp)
+        store.record_snapshot("yields:aave_v3_usdc", "apy", 0.0421, "RATIO", stamp)
+        store.record_snapshot("fred:DTB3", "tbill_3m", 0.0422, "RATIO", "2026-12-01T00:00:00Z")
+        yield store
+
+
+def delivered(cfg, text):
+    """A Notifier that records instead of sending, so delivery can be asserted."""
+    store = Store(cfg.db_path)
+    notifier = Notifier(cfg, store)
+    sent: list[str] = []
+    notifier.configured = True
+    notifier.send_text = sent.append
+    return notifier, sent
+
+
+def test_snapshot_with_three_values_mentions_only_those_three(cfg_with_rates, seeded):
+    facts = collect_facts(cfg_with_rates, seeded)
+    text = templated_summary(cfg_with_rates, facts, pending=0, gaps=[])
+    figures = set(re.findall(r"\$[\d,]+\.\d+|\d+\.\d+%", text))
+    assert figures == {"$611.87", "4.21%", "4.22%"}, text
+    assert "unavailable" not in text.lower()
+
+
+def test_each_fact_keeps_the_timestamp_of_its_own_row(cfg_with_rates, seeded):
+    facts = collect_facts(cfg_with_rates, seeded)
+    bill = next(f for f in facts if f.kind == "tbill")
+    assert bill.time == "2026-12-01T00:00:00Z"
+    assert bill.text == "4.22%"
+
+
+def test_an_invented_figure_is_named(cfg_with_rates, seeded):
+    facts = collect_facts(cfg_with_rates, seeded)
+    allowed = allowed_numbers(facts)
+    assert invented_numbers("The portfolio is $611.87 in total.", allowed) == []
+    assert invented_numbers("The portfolio is $999.99 in total.", allowed) == ["999.99"]
+    assert invented_numbers("It pays 6.10% now.", allowed) == ["6.10"]
+    # A date or a clock time is not a value, so it is not an invented one.
+    assert invented_numbers("Read at 2026-12-01T00:00:00Z, 14:02 UTC.", allowed) == []
+
+
+def test_a_placeholder_counts_as_invented(cfg_with_rates, seeded):
+    facts = collect_facts(cfg_with_rates, seeded)
+    assert invented_numbers("The rate is N/A today.", allowed_numbers(facts)) == ["<placeholder>"]
+
+
+def test_without_a_key_the_template_is_sent_and_says_why(cfg_with_rates, seeded, monkeypatch):
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    text, how, note = summary(cfg_with_rates, collect_facts(cfg_with_rates, seeded), [], [])
+    assert how == "template"
+    assert "OPENAI_API_KEY" in note
+    assert "$611.87" in text
+
+
+def test_a_good_model_reply_is_used(cfg_with_rates, seeded, monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    good = "The portfolio is $611.87 and the venue pays 4.21% against a 4.22% bill."
+    monkeypatch.setattr("monitor.digest._ask", lambda cfg, payload, correction="": good)
+    text, how, note = summary(cfg_with_rates, collect_facts(cfg_with_rates, seeded), [], [])
+    assert (text, how, note) == (good, "ai", "")
+
+
+def test_a_reply_with_a_new_number_is_asked_once_then_replaced(cfg_with_rates, seeded, monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    replies = iter(["It is worth $611.87, up 12.4% today.", "It is worth $611.87, up 12.4% today."])
+    prompts: list[str] = []
+
+    def fake(cfg, payload, correction=""):
+        prompts.append(correction)
+        return next(replies)
+
+    monkeypatch.setattr("monitor.digest._ask", fake)
+    text, how, note = summary(cfg_with_rates, collect_facts(cfg_with_rates, seeded), [], [])
+    assert how == "template"
+    assert "rejected twice" in note and "12.4" in note
+    assert "12.4" not in text
+    assert prompts[0] == "" and "12.4" in prompts[1]
+
+
+def test_the_second_reply_can_be_accepted(cfg_with_rates, seeded, monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    replies = iter(["It is worth $611.87, up 12.4%.", "It is worth $611.87, with the venue at 4.21%."])
+    monkeypatch.setattr("monitor.digest._ask", lambda cfg, payload, correction="": next(replies))
+    text, how, _ = summary(cfg_with_rates, collect_facts(cfg_with_rates, seeded), [], [])
+    assert how == "ai"
+    assert text.endswith("4.21%.")
+
+
+def test_an_unreachable_model_falls_back_to_the_template(cfg_with_rates, seeded, monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+
+    def dead(cfg, payload, correction=""):
+        raise ModelUnavailable("HTTP 503")
+
+    monkeypatch.setattr("monitor.digest._ask", dead)
+    text, how, note = summary(cfg_with_rates, collect_facts(cfg_with_rates, seeded), [], ["prices"])
+    assert how == "template"
+    assert "unreachable" in note
+    assert "Unavailable this run: prices." in text
+
+
+def test_compose_keeps_the_newest_alerts_and_drops_the_oldest(cfg_with_rates):
+    rows = [                             # newest first, as pending_alerts returns them
+        {"severity": "digest", "rule": "watchlist_level", "time": f"2026-12-0{i}T10:00:00Z",
+         "message": "x" * 200}
+        for i in range(8, 0, -1)
+    ]
+    text = compose(cfg_with_rates, None, rows, "Summary here.", limit=900)
+    assert text.startswith("Crypto monitor digest")
+    assert text.endswith(FOOTER)
+    assert "not shown)" in text
+    assert "2026-12-08" in text          # newest kept
+    assert "2026-12-01" not in text      # oldest dropped
+
+
+def test_weekly_review_says_what_it_cannot_measure(cfg_with_rates, seeded):
+    text = weekly_review(cfg_with_rates, seeded)
+    assert "no 7-day-old total is stored" in text
+    assert "No venue is marked as held" in text
+    assert "fee income" in text.lower()

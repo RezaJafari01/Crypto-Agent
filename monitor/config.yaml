@@ -66,6 +66,7 @@ thresholds:
   better_venue_points: 0.015      # an alternative 1.5 points better, 7 days running
   yield_suspicious_apy: 0.15      # 15% on a stablecoin is a risk signal
   tbill_days: 14                  # days below the 3-month bill before it speaks
+  gas_cost_share: 0.005           # digest: one transaction costing >0.5% of the amount
   max_alerts_per_hour: 10
   cooldown_minutes: 60
 
@@ -73,6 +74,31 @@ thresholds:
 # not while it stays on one side.
 watchlist:
   - {symbol: BTC, above: 120000, below: 85000}
+
+# Gas on the chain the positions live on. The rule compares one transaction's
+# cost with the amount a routine action would involve; both are settings here,
+# not guesses the program makes. 150,000 gas is one v3 swap; amount_usd is the
+# size of the action you would actually take.
+gas:
+  chain: bsc
+  gas_units: 150000
+  amount_usd: 600                 # roughly one lp position, for scale
+
+# Governance, read for the weekly digest only. space is the Snapshot space id
+# (snapshot.org/#/<space>): cakevote.eth is PancakeSwap's.
+governance:
+  url: https://hub.snapshot.org/graphql
+  spaces:
+    - {name: PancakeSwap, space: cakevote.eth}
+
+# The digest. The model writes prose from the stored snapshot; if the key is
+# absent or the endpoint is down, the templated summary is sent instead.
+# OPENAI_API_KEY lives in monitor/.env.
+digest:
+  model: gpt-4o-mini
+  api_url: https://api.openai.com/v1/chat/completions
+  timeout_seconds: 45
+  weekly_day: 1                   # ISO weekday 1 = Monday: review + proposals
 
 # Rates worth following. pool_id is DefiLlama's own pool id
 # (yields.llama.fi/chart/<pool_id>): a name lookup matches several pools per

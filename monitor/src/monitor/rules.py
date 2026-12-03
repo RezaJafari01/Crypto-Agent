@@ -14,6 +14,7 @@ from datetime import timedelta
 from typing import Any
 
 from .config import Config
+from .fetch.gas import SOURCE as GAS_SOURCE, GasRead
 from .fetch.lp import Position
 from .fetch.poolstats import SOURCE as POOL_SOURCE, PoolStats
 from .fetch.prices import Quote
@@ -32,12 +33,14 @@ RULE_YIELD_DROP = "yield_drop_30d"
 RULE_YIELD_SUSPICIOUS = "yield_suspicious_apy"
 RULE_BETTER_VENUE = "better_venue_7d"
 RULE_BELOW_TBILL = "yield_below_tbill"
+RULE_GAS = "gas_cost_share"
 
 YIELD_AVG_DAYS = 30          # the window a venue's own average comes from
 YIELD_AVG_MIN_DAYS = 20      # daily reads before that average means anything
 YIELD_TREND_DAYS = 7         # "for seven straight days"
 SUSPICIOUS_BUCKET = 0.05     # re-alert on a stablecoin rate only on a 5-point step
 
+GAS_BUCKET = 0.001      # re-alert only when the cost share steps by 0.1 point
 PEG_BUCKET = 0.005      # re-alert only when the deviation worsens by 0.5%
 PORTFOLIO_TOLERANCE = timedelta(hours=2)   # how far the "24h ago" sample may drift
 TVL_TOLERANCE = timedelta(hours=2)         # same, for a pool's 24h-ago tvl
@@ -64,6 +67,11 @@ class Armed:
 
 def _money(value: float) -> str:
     return f"${value:,.2f}"
+
+
+def _cost(value: float) -> str:
+    """A fee: never rounded into a false zero just because it is below a cent."""
+    return f"${value:,.4f}" if 0 < value < 0.01 else _money(value)
 
 
 def compact_usd(value: float) -> str:
@@ -921,6 +929,53 @@ def _apr_events(
     return events, Armed(rule, True, reason)
 
 
+def gas_events(cfg: Config, store: Store, read: GasRead | None) -> tuple[list[Event], Armed]:
+    """Whether one routine transaction has become expensive relative to the money moved.
+
+    Read-only program: this is not a warning about a trade it wants made, it is
+    the market-context line from the spec — the cost of one transaction next to
+    the amount that transaction would involve. Both figures come from this run.
+    """
+    rule = RULE_GAS
+    if read is None:
+        return [], Armed(rule, False, "no gas price this run")
+
+    share = read.share
+    if share < cfg.thresholds.gas_cost_share:
+        return [], Armed(rule, True)
+
+    fingerprint = f"gas:{read.chain}:{int(share / GAS_BUCKET)}"
+    if _seen_recently(store, fingerprint, cfg.thresholds.cooldown_minutes):
+        return [], Armed(rule, True)
+
+    return [
+        Event(
+            rule=rule,
+            severity="digest",
+            fingerprint=fingerprint,
+            message=(
+                f"One routine {read.chain} transaction would cost {_cost(read.cost_usd)},"
+                f" {_pct(share)} of the {_money(read.amount_usd)} it would involve\n"
+                f"{read.gas_units:,} gas at {read.gwei:,.4f} gwei, {read.token_symbol}"
+                f" {_money(read.token_price)} ({read.price_source}, {read.observed_at})."
+                f" The amount is the"
+                f" `gas.amount_usd` figure in config.yaml, not a position size.\n"
+                f"Above {_pct(cfg.thresholds.gas_cost_share)} the fee is a visible part of"
+                f" what the transaction is worth doing for. It is the network's price for"
+                f" block space at this moment, and it moves within minutes."
+            ),
+        )
+    ], Armed(rule, True)
+
+
+def gas_status(store: Store) -> Armed:
+    """Whether a gas cost has ever been stored, for `monitor status`."""
+    row = store.latest_snapshot("cost_usd", source=GAS_SOURCE)
+    if row is None:
+        return Armed(RULE_GAS, False, "no gas price read yet")
+    return Armed(RULE_GAS, True)
+
+
 def evaluate(
     cfg: Config,
     store: Store,
@@ -930,6 +985,7 @@ def evaluate(
     pool_stats: dict[str, PoolStats] | None = None,
     yield_reads: dict[str, YieldRead] | None = None,
     tbill: tuple[float, str] | None = None,
+    gas: GasRead | None = None,
 ) -> tuple[list[Event], list[Armed]]:
     events: list[Event] = []
 
@@ -963,7 +1019,10 @@ def evaluate(
     rate_events, rate_states = yield_events(cfg, store, yield_reads or {}, tbill)
     events.extend(rate_events)
 
+    gas_event_list, gas_state = gas_events(cfg, store, gas)
+    events.extend(gas_event_list)
+
     return events, [
         depeg_state, portfolio_state, balance_state, range_state, apr_state,
-        *health_states, watch_state, *rate_states,
+        *health_states, watch_state, *rate_states, gas_state,
     ]

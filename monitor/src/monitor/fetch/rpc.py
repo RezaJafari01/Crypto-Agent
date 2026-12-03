@@ -13,7 +13,9 @@ import requests
 
 DEFAULT_RPC = "https://bsc-dataseed.binance.org"
 USER_AGENT = "crypto-monitor/0.2 (read-only)"
-READ_METHODS = frozenset({"eth_getBalance", "eth_call", "eth_blockNumber", "eth_chainId"})
+READ_METHODS = frozenset(
+    {"eth_getBalance", "eth_call", "eth_blockNumber", "eth_chainId", "eth_gasPrice"}
+)
 
 
 class RpcError(Exception):

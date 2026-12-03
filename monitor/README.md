@@ -11,11 +11,45 @@ All commands below run from this directory.
 
     bin/monitor once        # one poll: fetch, evaluate, alert, store a snapshot
     bin/monitor status      # last success per source, current values, rules armed
+    bin/monitor digest      # today's summary, held alerts and the weekly sections
     bin/schedule start      # the 15-minute runner (start|stop|restart|status|rotate)
 
 `bin/schedule start` builds `.venv` from `requirements.txt` when it is missing or
 unusable, so after a workspace restore that one command is enough to bring the
 runner back. Secrets live in `.env`, which is gitignored.
+
+## The digest
+
+    bin/monitor digest                 # send it now, as the 08:00 job does
+    bin/monitor digest --governance    # ...with the weekly review and proposals too
+
+The 08:00 job sends one message: four to eight sentences built from the rows in
+the database, then every alert that was held by quiet hours or the hourly cap.
+Each figure is the one that was stored, with the timestamp of its own row; a
+source that failed is named as unavailable rather than left out. If nothing is
+stored yet, the command says so and sends nothing.
+
+Those sentences are written by a model when `OPENAI_API_KEY` is set in `.env`
+and by the template when it is not. The model only ever sees the snapshot, and
+its reply is checked against it: a figure that is not in the snapshot is
+rejected and it is asked once more, and if the second reply is still wrong the
+templated summary goes out instead. An unreachable endpoint, a bad key or an
+empty reply has the same result. The digest never fails because the model did.
+`digest.model` and `digest.api_url` in `config.yaml` choose the model; at
+`gpt-4o-mini` the cost is a fraction of a cent a day.
+
+On `digest.weekly_day` (ISO weekday, 1 = Monday) the message also carries the
+weekly review — portfolio move over seven days, each held venue's rate a week
+ago against now, and how much uncollected fees grew — and the governance list
+from `governance.spaces`, read from Snapshot's public hub. A proposal is named in
+the week it appears and not again; a space that does not answer is reported in
+the same section. Governance never arrives as an alert.
+
+`monitor once` also reads the gas price on the positions' chain and stores the
+cost of one routine transaction at the `gas.gas_units` and `gas.amount_usd` in
+`config.yaml`. When that cost passes `thresholds.gas_cost_share` of the amount,
+a digest-tier alert says so. On BSC today it is a fraction of a cent, so the
+rule stays quiet; the figure is printed by every poll and by `monitor status`.
 
 ## Keep it running
 
