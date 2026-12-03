@@ -150,6 +150,20 @@ def collect_facts(cfg: Config, store: Store) -> list[Fact]:
                  clause, float(len(unvalued)), "COUNT")
         )
 
+    # The digest is assembled from whatever is stored, so a monitor that stopped
+    # sampling would otherwise read exactly like a quiet, healthy account. Two
+    # poll intervals of silence is a gap rather than a schedule, and it is stated
+    # once, with the row that proves it, instead of left for the reader to notice.
+    newest = store.conn.execute("SELECT MAX(time) AS t FROM snapshots").fetchone()["t"]
+    if newest:
+        idle = parse_iso(utc_now()) - parse_iso(newest)
+        if idle > timedelta(minutes=2 * cfg.schedule.poll_minutes):
+            facts.append(
+                Fact("stalled", "how long the monitor has been silent",
+                     f"nothing has been read since {newest}, {idle.total_seconds() / 3600:.1f}h ago",
+                     idle.total_seconds() / 3600, "HOURS")
+            )
+
     for venue in cfg.yield_venues:
         row = store.latest_snapshot("apy", source=f"yields:{venue.name}")
         if row is None:
@@ -196,6 +210,11 @@ def templated_summary(cfg: Config, facts: list[Fact], gaps: list[str]) -> str:
         sentences.append(f"No portfolio total is stored as of {utc_now()}, so there is none to report.")
     else:
         sentences.append(f"The portfolio is worth {worth.text} at {worth.time}.")
+
+    # Before the rest, because it changes how every figure after it is read.
+    stale = _fact("stalled", facts)
+    if stale is not None:
+        sentences.append(f"The monitor has been silent: {stale.text}.")
 
     count = _fact("lp_count", facts)
     combined = _fact("lp_total", facts)
