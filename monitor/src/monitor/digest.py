@@ -53,7 +53,7 @@ class Fact:
     text: str        # formatted for a sentence, e.g. "$611.87"
     value: float
     unit: str        # USD | RATIO | TOKEN
-    time: str        # the row's own timestamp
+    time: str = ""   # the row's own timestamp; empty when no single read covers the figure
 
 
 def _money(value: float) -> str:
@@ -110,8 +110,11 @@ def collect_facts(cfg: Config, store: Store) -> list[Fact]:
         count = len(positions)
         combined = sum(f.value for f in positions)
         largest = max(positions, key=lambda f: f.value)
+        # The count is the set of positions tracked now, not a reading taken at
+        # one moment: the rows behind it were read at different times, so it
+        # carries no time rather than borrowing one that would be wrong.
         facts.append(
-            Fact("lp_count", "lp positions tracked", str(count), float(count), "COUNT", read_at)
+            Fact("lp_count", "lp positions tracked", str(count), float(count), "COUNT")
         )
         facts.append(
             Fact("lp_total", "lp positions combined", _money(combined), combined, "USD", read_at)
@@ -335,6 +338,14 @@ def _pending_fact(pending: list) -> Fact | None:
     return Fact("pending", "alerts held for this digest", str(count), float(count), "COUNT", utc_now())
 
 
+def _payload_fact(f: Fact) -> dict:
+    """One reading for the model. A figure no single read covers carries no read_at."""
+    row = {"what": f.label, "value": f.text, "unit": f.unit}
+    if f.time:
+        row["read_at"] = f.time
+    return row
+
+
 def summary(
     cfg: Config, facts: list[Fact], pending: list, gaps: list[str]
 ) -> tuple[str, str, str]:
@@ -346,10 +357,7 @@ def summary(
         return template, "template", "OPENAI_API_KEY is not set"
 
     payload = {
-        "facts": [
-            {"what": f.label, "value": f.text, "unit": f.unit, "read_at": f.time}
-            for f in counted
-        ],
+        "facts": [_payload_fact(f) for f in counted],
         "alerts_held": [
             {"rule": row["rule"], "at": row["time"], "what": row["message"].splitlines()[0]}
             for row in pending

@@ -108,7 +108,9 @@ def test_the_templates_counts_and_labels_are_facts_of_their_own(cfg_with_rates, 
     assert (count.text, count.value) == ("2", 2.0)
     assert (combined.text, combined.value) == ("$400.00", 400.0)
     assert (largest.text, largest.value) == ("$300.00", 300.0)
-    assert count.time == combined.time == largest.time
+    # The count is the set tracked now, not one reading, so it carries no time.
+    assert count.time == ""
+    assert combined.time == largest.time == stamp
 
     allowed = allowed_numbers(facts)
     assert invented_numbers("2 lp positions hold $400.00 in total.", allowed) == []
@@ -128,11 +130,31 @@ def test_a_sum_of_rows_read_at_different_times_is_stamped_with_the_oldest(cfg_wi
     total = next(f for f in facts if f.kind == "lp_total")
     count = next(f for f in facts if f.kind == "lp_count")
     assert (total.text, total.time) == ("$400.00", "2026-11-20T00:00:00Z")
-    assert count.time == "2026-11-20T00:00:00Z"
+    assert count.time == ""
 
     text = templated_summary(cfg_with_rates, facts, gaps=[])
     assert "read between 2026-11-20T00:00:00Z and 2026-12-03T15:40:03Z" in text
     assert invented_numbers(text, allowed_numbers(facts)) == []
+
+
+def test_the_model_payload_omits_the_time_a_figure_does_not_have(cfg_with_rates, seeded, monkeypatch):
+    """The count has no single read, so the snapshot the model sees says no read_at for it."""
+    with Store(cfg_with_rates.db_path) as store:
+        stamp = utc_now()
+        store.record_snapshot("lp:1", "value_usd", 300.0, "USD", stamp)
+        store.record_snapshot("lp:2", "value_usd", 100.0, "USD", stamp)
+        facts = collect_facts(cfg_with_rates, store)
+
+    seen: list[dict] = []
+    reply = "2 lp positions hold $400.00."
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    monkeypatch.setattr("monitor.digest._ask",
+                        lambda cfg, payload, correction="": seen.append(payload) or reply)
+    summary(cfg_with_rates, facts, [], [])
+
+    by_what = {row["what"]: row for row in seen[0]["facts"]}
+    assert "read_at" not in by_what["lp positions tracked"]
+    assert by_what["lp positions combined"]["read_at"] == stamp
 
 
 def test_the_model_may_repeat_every_figure_the_template_prints(cfg_with_rates, seeded, monkeypatch):
