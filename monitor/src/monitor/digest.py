@@ -187,6 +187,17 @@ def collect_facts(cfg: Config, store: Store) -> list[Fact]:
                  float(gas["value"]), "USD", gas["time"])
         )
 
+    # An alert that never arrived and is past its retry window is a gap in the
+    # record, not a held one, so it gets its own fact rather than being folded
+    # into the carried count.
+    undelivered = store.undelivered_alerts()
+    if undelivered:
+        facts.append(
+            Fact("undelivered", "alerts never delivered",
+                 str(len(undelivered)), float(len(undelivered)), "COUNT",
+                 undelivered[0]["time"])
+        )
+
     return facts
 
 
@@ -253,6 +264,12 @@ def templated_summary(cfg: Config, facts: list[Fact], gaps: list[str]) -> str:
     held = _fact("pending", facts)
     if held is not None:
         sentences.append(f"{held.text} alert(s) are carried in this digest and appear below.")
+
+    lost = _fact("undelivered", facts)
+    if lost is not None:
+        sentences.append(
+            f"{lost.text} alert(s) have never been delivered; the oldest is from {lost.time}."
+        )
 
     if gaps:
         sentences.append(f"Unavailable this run: {', '.join(gaps)}.")
