@@ -140,6 +140,34 @@ def test_the_digest_resends_a_failed_alert_and_marks_it_delivered(
     assert (row["delivered"], row["delivery"]) == (1, "ok")
 
 
+def test_undelivered_alerts_are_only_those_past_the_retry_window(cfg_with_rates):
+    """A fresh failure is a retry; an old one is a permanent gap in the record."""
+    with Store(cfg_with_rates.db_path) as store:
+        _insert_alert(store, "fresh_failed", 60, "failed")
+        _insert_alert(store, "old_failed", 25 * 60, "failed")
+        _insert_alert(store, "old_unsent", 25 * 60, "unsent")
+        delivered = _insert_alert(store, "delivered_old", 25 * 60, "ok")
+        store.set_delivery(delivered, True, "ok")
+
+    with Store(cfg_with_rates.db_path) as store:
+        rows = store.undelivered_alerts()
+
+    assert {row["rule"] for row in rows} == {"old_failed", "old_unsent"}
+
+
+def test_a_never_delivered_alert_is_named_with_its_age(cfg_with_rates, seeded):
+    with Store(cfg_with_rates.db_path) as store:
+        _insert_alert(store, "balance_fetch_failed", 25 * 60, "unsent")
+
+    facts = collect_facts(cfg_with_rates, seeded)
+    lost_facts = [f for f in facts if f.kind == "undelivered"]
+    assert len(lost_facts) == 1
+    assert lost_facts[0].value == 1
+    text = templated_summary(cfg_with_rates, facts, gaps=[])
+    assert "1 alert(s) have never been delivered" in text
+    assert invented_numbers(text, allowed_numbers(facts)) == []
+
+
 def test_snapshot_with_three_values_mentions_only_those_three(cfg_with_rates, seeded):
     facts = collect_facts(cfg_with_rates, seeded)
     text = templated_summary(cfg_with_rates, facts, gaps=[])

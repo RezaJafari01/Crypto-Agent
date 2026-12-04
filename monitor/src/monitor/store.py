@@ -250,6 +250,22 @@ class Store:
             args.append(cap)
         return list(self.conn.execute(sql, args))
 
+    def undelivered_alerts(self, older_than_hours: float = 24) -> list[sqlite3.Row]:
+        """Alerts that were never delivered and are past the retry window.
+
+        `retry_alerts` covers the first 24 hours, so anything here has already
+        had its chance and is now a permanent gap rather than a pending one.
+        Oldest first, so the age reported is the age of the oldest one.
+        """
+        cutoff = iso(parse_iso(utc_now()) - timedelta(hours=older_than_hours))
+        return list(
+            self.conn.execute(
+                "SELECT * FROM alerts WHERE delivered=0 AND time<?"
+                " ORDER BY time ASC, id ASC",
+                (cutoff,),
+            )
+        )
+
     def recent_alerts(self, limit: int = 5) -> list[sqlite3.Row]:
         return list(
             self.conn.execute("SELECT * FROM alerts ORDER BY id DESC LIMIT ?", (limit,))

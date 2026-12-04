@@ -527,6 +527,14 @@ def cmd_status(cfg: Config) -> int:
                 f"awaiting retry      {len(awaiting)} failed send(s) within 24h"
                 " (the next digest carries up to 5)"
             )
+        lost = store.undelivered_alerts()
+        if lost:
+            oldest = parse_iso(lost[0]["time"])
+            age = (parse_iso(utc_now()) - oldest).total_seconds() / 3600
+            print(
+                f"undelivered        {len(lost)} alert(s), oldest {age:.1f}h ago,"
+                " never delivered"
+            )
         recent = store.recent_alerts(3)
         if not recent:
             print("last alert         none stored")
