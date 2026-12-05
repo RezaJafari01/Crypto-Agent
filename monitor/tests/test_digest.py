@@ -463,3 +463,67 @@ def test_weekly_review_says_what_it_cannot_measure(cfg_with_rates, seeded):
     assert "no 7-day-old total is stored" in text
     assert "No venue is marked as held" in text
     assert "fee income" in text.lower()
+
+
+class _SendingNotifier:
+    def __init__(self, cfg, store):
+        self.configured = True
+
+    def send_text(self, text):
+        pass
+
+
+class _RefusingNotifier(_SendingNotifier):
+    def send_text(self, text):
+        from monitor.notify import NotifyError
+
+        raise NotifyError("telegram sendMessage refused: chat not found")
+
+
+def test_a_sent_digest_is_recorded_so_its_age_can_be_read(cfg_with_rates, monkeypatch):
+    """Without a record, a digest job that stopped looks the same as a quiet one."""
+    from monitor import cli
+
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.setattr(cli, "Notifier", _SendingNotifier)
+    with Store(cfg_with_rates.db_path) as store:
+        _insert_alert(store, "gas_cost_share", 60, "quiet")   # something to carry
+
+    assert cli.cmd_digest(cfg_with_rates) == 0
+
+    with Store(cfg_with_rates.db_path) as store:
+        when = cli.last_digest(store)
+    assert when is not None
+    assert when[1] < 0.1                      # sent just now
+
+
+def test_a_digest_that_could_not_be_sent_records_nothing(cfg_with_rates, monkeypatch):
+    """A refusal must leave the old timestamp alone, so the age keeps growing."""
+    from monitor import cli
+
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.setattr(cli, "Notifier", _RefusingNotifier)
+    old = iso(parse_iso(utc_now()) - timedelta(hours=30))
+    with Store(cfg_with_rates.db_path) as store:
+        store.record_snapshot("digest", "sent", 1, "COUNT", old)
+
+    assert cli.cmd_digest(cfg_with_rates) == 1
+
+    with Store(cfg_with_rates.db_path) as store:
+        when = cli.last_digest(store)
+    assert when is not None and when[0] == old
+    assert when[1] > cli.DIGEST_STALE_HOURS
+
+
+def test_a_digest_older_than_a_day_and_two_hours_is_overdue(cfg_with_rates):
+    """The threshold is one daily send plus slack, and nothing more."""
+    from monitor import cli
+
+    fresh = iso(parse_iso(utc_now()) - timedelta(hours=25))
+    stale = iso(parse_iso(utc_now()) - timedelta(hours=27))
+    for name, stamp in (("fresh", fresh), ("stale", stale)):
+        # One store each: the newer row would answer for the older one otherwise.
+        with Store(cfg_with_rates.db_path.parent / f"digest-{name}.db") as store:
+            store.record_snapshot("digest", "sent", 1, "COUNT", stamp)
+            _, age = cli.last_digest(store)
+        assert (age > cli.DIGEST_STALE_HOURS) is (stamp == stale)

@@ -29,14 +29,21 @@ Each figure is the one that was stored, with the timestamp of its own row; a
 source that failed is named as unavailable rather than left out. If nothing is
 stored yet, the command says so and sends nothing.
 
+`monitor status` also prints when the last digest was sent and flags one older
+than 26 hours, because a digest job that stopped and a day with nothing to say
+look the same otherwise.
+
 Those sentences are written by a model when `OPENAI_API_KEY` is set in `.env`
 and by the template when it is not. The model only ever sees the snapshot, and
 its reply is checked against it: a figure that is not in the snapshot is
 rejected and it is asked once more, and if the second reply is still wrong the
 templated summary goes out instead. An unreachable endpoint, a bad key or an
 empty reply has the same result. The digest never fails because the model did.
-`digest.model` and `digest.api_url` in `config.yaml` choose the model; at
-`gpt-4o-mini` the cost is a fraction of a cent a day.
+`digest.model` and `digest.api_url` in `config.yaml` choose the model. The default
+is `gpt-5.4-mini` ($0.75 input / $4.50 output per million tokens), which is a few
+hundred tokens a day, so the cost is well under a cent. It sends no `temperature`:
+the GPT-5 family rejects a non-default value on its reasoning models, and a 400
+there would quietly cost every digest its prose.
 
 On `digest.weekly_day` (ISO weekday, 1 = Monday) the message also carries the
 weekly review — portfolio move over seven days, each held venue's rate a week
