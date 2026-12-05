@@ -39,7 +39,7 @@ CREATE TABLE IF NOT EXISTS alerts (
     message     TEXT NOT NULL,
     fingerprint TEXT NOT NULL,
     delivered   INTEGER NOT NULL DEFAULT 0,
-    delivery    TEXT                     -- ok | failed | capped | quiet | unsent
+    delivery    TEXT                     -- ok | failed | capped | quiet | unsent | superseded
 );
 
 CREATE TABLE IF NOT EXISTS rule_state (
@@ -275,11 +275,16 @@ class Store:
         `retry_alerts` covers the first 24 hours, so anything here has already
         had its chance and is now a permanent gap rather than a pending one.
         Oldest first, so the age reported is the age of the oldest one.
+
+        `superseded` is the one exclusion: the condition that caused the alert
+        was fixed later, so the missing send is history rather than an open gap.
+        The row keeps `delivered=0` because it really was never sent.
         """
         cutoff = iso(parse_iso(utc_now()) - timedelta(hours=older_than_hours))
         return list(
             self.conn.execute(
                 "SELECT * FROM alerts WHERE delivered=0 AND time<?"
+                " AND (delivery IS NULL OR delivery!='superseded')"
                 " ORDER BY time ASC, id ASC",
                 (cutoff,),
             )
