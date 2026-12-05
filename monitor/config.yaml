@@ -75,6 +75,31 @@ thresholds:
 watchlist:
   - {symbol: BTC, above: 120000, below: 85000}
 
+# Wallet history: new token approvals granted by the address above, and any
+# change of owner on a position token the program reads. The default RPC refuses
+# eth_getLogs, so this names one that serves a contract-and-range query. Only the
+# token contracts in the `tokens` list are scanned; an approval on any other
+# token is outside this watch and is not claimed otherwise.
+wallet_events:
+  enabled: true
+  rpc_url: https://bsc.publicnode.com
+  lookback_blocks: 2000            # largest range one request asks for; a longer gap is read in chunks
+
+# Exchange spot balances. Off until a read-only key exists: no exchange request
+# is made while enabled is false. Kraken is the default because it reports the
+# key's own permissions and is reachable without a VPN from more places. OKX is
+# implemented too, but its host depends on where the account was registered:
+# openapi.okx.com (global), us.okx.com (US & AU), eea.okx.com (EU). Missing or
+# non-read-only scopes are refused, and no balance is read until the key proves
+# read-only. Credentials live in .env only: KRAKEN_API_KEY, KRAKEN_API_SECRET,
+# or OKX_API_KEY, OKX_API_SECRET, OKX_API_PASSPHRASE.
+exchange:
+  enabled: false
+  name: kraken
+  base_url: https://api.kraken.com
+  timeout_seconds: 20
+  retries: 1
+
 # Gas on the chain the positions live on. The rule compares one transaction's
 # cost with the amount a routine action would involve; both are settings here,
 # not guesses the program makes. 150,000 gas is one v3 swap; amount_usd is the

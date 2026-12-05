@@ -109,6 +109,25 @@ class Store:
         )
         self.conn.commit()
 
+    def replace_snapshot(
+        self, source: str, key: str, value: float, unit: str, observed_at: str
+    ) -> None:
+        """Keep one row for a marker whose new value supersedes the old one.
+
+        `record_snapshot` is keyed on (source, key, time), so two writes in the
+        same second would silently drop the second. A scan boundary is a
+        position, not a history, and it must advance even then.
+        """
+        self.conn.execute(
+            "DELETE FROM snapshots WHERE source=? AND key=?", (source, key)
+        )
+        self.conn.execute(
+            "INSERT INTO snapshots (time, source, key, value, unit, recorded_at)"
+            " VALUES (?, ?, ?, ?, ?, ?)",
+            (observed_at, source, key, float(value), unit, utc_now()),
+        )
+        self.conn.commit()
+
     def latest_snapshot(self, key: str, source: str | None = None) -> sqlite3.Row | None:
         if source:
             cur = self.conn.execute(

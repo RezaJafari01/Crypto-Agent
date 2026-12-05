@@ -86,6 +86,36 @@ class DigestSettings:
 
 
 @dataclass
+class WalletEvents:
+    """Where the wallet's approval and position-ownership logs are read.
+
+    A separate endpoint because the default RPC refuses eth_getLogs outright;
+    this one serves a query that names a contract and a small block range.
+    """
+
+    enabled: bool = True
+    rpc_url: str = "https://bsc.publicnode.com"
+    lookback_blocks: int = 2000
+    timeout_seconds: float = 20.0
+    retries: int = 1
+
+
+@dataclass
+class ExchangeSettings:
+    """An exchange spot account to read, disabled until a read-only key exists.
+
+    `base_url` is not cosmetic: OKX requires the host of the region the account
+    was registered in (openapi for global, us for US/AU, eea for the EU).
+    """
+
+    enabled: bool = False
+    name: str = "kraken"
+    base_url: str = "https://api.kraken.com"
+    timeout_seconds: float = 20.0
+    retries: int = 1
+
+
+@dataclass
 class YieldVenue:
     """One rate to follow. `held` separates a venue the money is in from a benchmark."""
 
@@ -120,6 +150,8 @@ class Config:
     governance_spaces: list[GovernanceSpace] = field(default_factory=list)
     governance_url: str = "https://hub.snapshot.org/graphql"
     gas: dict[str, Any] = field(default_factory=dict)
+    wallet_events: WalletEvents = field(default_factory=WalletEvents)
+    exchange: ExchangeSettings = field(default_factory=ExchangeSettings)
     digest: DigestSettings = field(default_factory=DigestSettings)
     tbill_url: str = "https://fred.stlouisfed.org/graph/fredgraph.csv?id=DTB3"
     db_path: Path = DEFAULT_DB_PATH
@@ -361,6 +393,66 @@ def load_config(path: str | os.PathLike | None = None) -> Config:
     if gas.get("amount_usd") is not None and float(gas["amount_usd"]) <= 0:
         raise ConfigError("gas.amount_usd must be a positive amount")
 
+    # Wallet events -------------------------------------------------------
+    # Absent means default-on with the endpoint that serves log queries: the
+    # capability is part of the spec, so silence in config must not disable it.
+    events_raw = raw.get("wallet_events") or {}
+    if not isinstance(events_raw, dict):
+        raise ConfigError("wallet_events must be a mapping")
+    events_url = str(events_raw.get("rpc_url") or WalletEvents.rpc_url).strip()
+    if not re.match(r"^https?://", events_url):
+        raise ConfigError("wallet_events.rpc_url must be an http(s) URL")
+    lookback = int(events_raw.get("lookback_blocks") or WalletEvents.lookback_blocks)
+    if not 50 <= lookback <= 100_000:
+        raise ConfigError("wallet_events.lookback_blocks must be between 50 and 100000")
+    events_timeout = float(
+        events_raw.get("timeout_seconds") or WalletEvents.timeout_seconds
+    )
+    if events_timeout <= 0:
+        raise ConfigError("wallet_events.timeout_seconds must be positive")
+    wallet_events = WalletEvents(
+        enabled=bool(events_raw.get("enabled", True)),
+        rpc_url=events_url,
+        lookback_blocks=lookback,
+        timeout_seconds=events_timeout,
+        retries=max(0, int(events_raw.get("retries", WalletEvents.retries))),
+    )
+
+    # Exchange ------------------------------------------------------------
+    # Off by default: without a read-only key there is nothing to read, and an
+    # enabled-but-misconfigured exchange must fail loudly rather than vanish.
+    exchange_raw = raw.get("exchange") or {}
+    if not isinstance(exchange_raw, dict):
+        raise ConfigError("exchange must be a mapping")
+    exchange_name = str(exchange_raw.get("name") or "kraken").strip().lower()
+    exchange_hosts = {
+        "kraken": "https://api.kraken.com",
+        # OKX requires the host of the region the account was registered in.
+        "okx": "https://openapi.okx.com",
+    }
+    if exchange_name not in exchange_hosts:
+        raise ConfigError(
+            f"exchange.name: '{exchange_name}' has no adapter; "
+            f"choose one of {', '.join(sorted(exchange_hosts))}"
+        )
+    exchange_base = str(
+        exchange_raw.get("base_url") or exchange_hosts[exchange_name]
+    ).strip().rstrip("/")
+    if not re.match(r"^https://", exchange_base):
+        raise ConfigError("exchange.base_url must be an https URL")
+    exchange_timeout = float(
+        exchange_raw.get("timeout_seconds") or ExchangeSettings.timeout_seconds
+    )
+    if exchange_timeout <= 0:
+        raise ConfigError("exchange.timeout_seconds must be positive")
+    exchange = ExchangeSettings(
+        enabled=bool(exchange_raw.get("enabled", False)),
+        name=exchange_name,
+        base_url=exchange_base,
+        timeout_seconds=exchange_timeout,
+        retries=max(0, int(exchange_raw.get("retries", ExchangeSettings.retries))),
+    )
+
     # Governance ----------------------------------------------------------
     # A named forum, read for the weekly digest. Proposals are never alerts.
     gov_raw = raw.get("governance") or {}
@@ -413,6 +505,8 @@ def load_config(path: str | os.PathLike | None = None) -> Config:
         governance_spaces=governance_spaces,
         governance_url=str(gov_raw.get("url") or Config.governance_url),
         gas=dict(gas),
+        wallet_events=wallet_events,
+        exchange=exchange,
         digest=digest,
         tbill_url=str(yield_raw.get("tbill_url") or Config.tbill_url),
         db_path=db_path,

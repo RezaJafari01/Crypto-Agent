@@ -18,6 +18,7 @@ from .fetch.gas import SOURCE as GAS_SOURCE, GasRead
 from .fetch.lp import Position
 from .fetch.poolstats import SOURCE as POOL_SOURCE, PoolStats
 from .fetch.prices import Quote
+from .fetch.wallet_events import SOURCE as WALLET_EVENTS_SOURCE, Approval, PositionMove
 from .fetch.yields import TB_SOURCE, YieldRead
 from .store import Store, iso, parse_iso, utc_now
 
@@ -34,6 +35,8 @@ RULE_YIELD_SUSPICIOUS = "yield_suspicious_apy"
 RULE_BETTER_VENUE = "better_venue_7d"
 RULE_BELOW_TBILL = "yield_below_tbill"
 RULE_GAS = "gas_cost_share"
+RULE_APPROVAL = "new_token_approval"
+RULE_POSITION_MOVED = "lp_position_moved"
 
 YIELD_AVG_DAYS = 30          # the window a venue's own average comes from
 YIELD_AVG_MIN_DAYS = 20      # daily reads before that average means anything
@@ -976,6 +979,97 @@ def gas_status(store: Store) -> Armed:
     return Armed(RULE_GAS, True)
 
 
+def _short(address: str) -> str:
+    return f"{address[:6]}…{address[-4:]}" if len(address) >= 10 else address
+
+
+def wallet_event_events(
+    cfg: Config,
+    store: Store,
+    approvals: list[Approval],
+    moves: list[PositionMove],
+) -> list[Event]:
+    """Speak once for each new approval and each ownership change, both digest tier.
+
+    Neither is in the spec's critical table, so neither jumps the queue: an
+    approval is a standing permission rather than a transfer, and an ownership
+    change can be a stake or an unstake as easily as a loss. The message says
+    which of those the program can and cannot tell apart.
+    """
+    events: list[Event] = []
+    cooldown = cfg.thresholds.cooldown_minutes
+
+    for approval in approvals:
+        fingerprint = (
+            f"approval:{approval.symbol}:{approval.spender.lower()}:{approval.tx.lower()}"
+        )
+        if _seen_recently(store, fingerprint, cooldown):
+            continue
+        if approval.unlimited:
+            amount = "an unlimited amount"
+        elif approval.amount is None:
+            amount = "an amount that could not be decoded"
+        else:
+            amount = f"{approval.amount:,.6g} {approval.symbol}"
+        events.append(
+            Event(
+                rule=RULE_APPROVAL,
+                severity="digest",
+                fingerprint=fingerprint,
+                message=(
+                    f"New approval: {approval.symbol} spendable by {_short(approval.spender)}\n"
+                    f"{amount} allowed to {approval.spender}, tx {approval.tx},"
+                    f" block {approval.block}, read {approval.observed_at}\n"
+                    f"An approval is a standing permission, not a transfer: it lets that"
+                    f" address move the token until the allowance is used or changed."
+                    f" Only the token contracts listed in config.yaml are watched."
+                ),
+            )
+        )
+
+    for move in moves:
+        fingerprint = (
+            f"lp_moved:{move.token_id}:{move.tx.lower()}:{move.block}:{move.to_addr.lower()}"
+        )
+        if _seen_recently(store, fingerprint, cooldown):
+            continue
+        events.append(
+            Event(
+                rule=RULE_POSITION_MOVED,
+                severity="digest",
+                fingerprint=fingerprint,
+                message=(
+                    f"LP #{move.token_id} changed owner\n"
+                    f"from {_short(move.from_addr)} to {_short(move.to_addr)}, tx {move.tx},"
+                    f" block {move.block}, read {move.observed_at}\n"
+                    f"The position is no longer held by the address it was last seen"
+                    f" under. The program cannot tell whether this was your transaction;"
+                    f" it can only report that the owner changed."
+                ),
+            )
+        )
+
+    return events
+
+
+def wallet_events_status(cfg: Config, store: Store) -> list[Armed]:
+    """Whether both wallet-history rules have what they need, from stored state alone."""
+    if not cfg.wallet_events.enabled:
+        reason = "wallet_events is disabled in config.yaml"
+        return [Armed(RULE_APPROVAL, False, reason), Armed(RULE_POSITION_MOVED, False, reason)]
+    if not [t for t in cfg.tokens if t.contract]:
+        reason = "no token contract in config.yaml"
+        return [Armed(RULE_APPROVAL, False, reason), Armed(RULE_POSITION_MOVED, False, reason)]
+    failures = store.failures(WALLET_EVENTS_SOURCE)
+    if failures:
+        reason = f"log scan failed {failures}x in a row"
+        return [Armed(RULE_APPROVAL, False, reason), Armed(RULE_POSITION_MOVED, False, reason)]
+    if store.latest_snapshot("scan_block", source=WALLET_EVENTS_SOURCE) is None:
+        reason = "no log scan yet"
+        return [Armed(RULE_APPROVAL, False, reason), Armed(RULE_POSITION_MOVED, False, reason)]
+    return [Armed(RULE_APPROVAL, True), Armed(RULE_POSITION_MOVED, True)]
+
+
 def evaluate(
     cfg: Config,
     store: Store,
@@ -986,6 +1080,9 @@ def evaluate(
     yield_reads: dict[str, YieldRead] | None = None,
     tbill: tuple[float, str] | None = None,
     gas: GasRead | None = None,
+    approvals: list[Approval] | tuple[()] = (),
+    position_moves: list[PositionMove] | tuple[()] = (),
+    wallet_scan: tuple[bool, str] | None = None,
 ) -> tuple[list[Event], list[Armed]]:
     events: list[Event] = []
 
@@ -1022,7 +1119,17 @@ def evaluate(
     gas_event_list, gas_state = gas_events(cfg, store, gas)
     events.extend(gas_event_list)
 
+    events.extend(wallet_event_events(cfg, store, list(approvals), list(position_moves)))
+    scan_ok, scan_reason = wallet_scan or (
+        False,
+        "no wallet log scan this run",
+    )
+    wallet_states = [
+        Armed(RULE_APPROVAL, scan_ok, "" if scan_ok else scan_reason),
+        Armed(RULE_POSITION_MOVED, scan_ok, "" if scan_ok else scan_reason),
+    ]
+
     return events, [
         depeg_state, portfolio_state, balance_state, range_state, apr_state,
-        *health_states, watch_state, *rate_states, gas_state,
+        *health_states, watch_state, *rate_states, *wallet_states, gas_state,
     ]

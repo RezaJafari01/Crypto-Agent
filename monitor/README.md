@@ -33,6 +33,11 @@ stored yet, the command says so and sends nothing.
 than 26 hours, because a digest job that stopped and a day with nothing to say
 look the same otherwise.
 
+Every position's share of the portfolio is printed beside its pool figures, from
+the same total the portfolio line above it shows. An incomplete lp read leaves
+the total unknown, so no share is printed either — a share of a partial total
+would overstate the concentration it is meant to reveal.
+
 Those sentences are written by a model when `OPENAI_API_KEY` is set in `.env`
 and by the template when it is not. The model only ever sees the snapshot, and
 its reply is checked against it: a figure that is not in the snapshot is
@@ -57,6 +62,111 @@ cost of one routine transaction at the `gas.gas_units` and `gas.amount_usd` in
 `config.yaml`. When that cost passes `thresholds.gas_cost_share` of the amount,
 a digest-tier alert says so. On BSC today it is a fraction of a cent, so the
 rule stays quiet; the figure is printed by every poll and by `monitor status`.
+
+## Wallet history
+
+    # in config.yaml
+    wallet_events:
+      enabled: true
+      rpc_url: https://bsc.publicnode.com
+      lookback_blocks: 2000
+
+Each poll reads two kinds of event log and turns either into a digest-tier alert:
+
+* a new approval on any token contract listed in `tokens`, where the wallet is
+the owner. The message names the spender, the allowance (unlimited is said in
+words) and the transaction. An approval is a standing permission, not a
+transfer, and the message says so.
+* a transfer of a position token the program already reads. It names the old and
+new owner and states plainly that the program cannot tell whether the
+transaction was yours.
+
+The default `bsc-dataseed` endpoint refuses `eth_getLogs` outright, which is why
+this block names its own RPC. Public endpoints also refuse a network-wide scan,
+so only the contracts in `tokens` are watched; an approval on any other token is
+outside this watch, and the alert text says which contracts were checked rather
+than implying the whole address is covered.
+
+The first scan records the current block as the boundary and sends nothing: an
+approval from last month is history, not news. Every later scan starts one block
+after the stored boundary, so a poll reads only what is new. The endpoint is
+load balanced, and a node rejects a log query whose `toBlock` is past its own
+head, so each scan stops 64 blocks short of the head it read. Lags of 8 and 18
+blocks were measured in `logs/poll.log`; 64 blocks is about 48 seconds on BSC,
+which leaves room for whichever node answers the next request and costs nothing
+worth counting on a 15-minute poll.
+
+`lookback_blocks` is the largest range one request asks for, not a limit on how
+much is read. A longer gap is caught up in consecutive chunks of that size, and
+the boundary is stored after each chunk, so a long outage is read rather than
+clamped away. One poll reads at most ten chunks: if the backlog is larger, the
+blocks left are counted as pending, named in `logs/poll.log`, reported by the
+heartbeat, and named in the next digest's unavailable sentence. The next poll
+continues at the first unread block. A chunk that fails records the failure
+and keeps the chunks already read; the next poll resumes at that chunk's own
+start, since it is the first block still unread, so blocks already read are not
+re-read and no range is presented as "no new approvals" when part of it was
+never read.
+
+## Exchange balances (disabled: unavailable from this jurisdiction)
+
+This is decided, not pending. The account holder is resident in Iran, and the
+venues whose API has this shape do not serve Iran: Kraken lists it under
+Prohibited Regions and blocks the whole domain at the edge, Binance answers 451
+and Bybit 403 to the same address. The adapters stay because they are correct and
+portable, but no key is being sought and none should be. A declared-balance file
+is the honest way to include holdings the program cannot read; nothing here
+pretends a blocked read is a temporary fault.
+
+The `exchange` block in `config.yaml` is off by default. While `enabled: false`
+no exchange request is made and no credential is read. Two adapters exist, and
+`name` picks one:
+
+* **Kraken (default).** `POST /0/private/GetApiKeyInfo` returns the key's own
+  `permissions`, `ip_allowlist` and signing scheme, and needs no permission
+  itself, so even a dangerous key can be inspected. Kraken also answers from
+  places where OKX does not. Balances come from `POST /0/private/Balance` with
+  `assetVersion=1`, which returns `BTC`/`USD` rather than `XXBT`/`ZUSD`.
+* **OKX.** `GET /api/v5/account/config` returns `perm`. `base_url` must match
+  where the account was registered: `openapi.okx.com` (global), `us.okx.com`
+  (US and AU), `eea.okx.com` (EU); the global host does not work for the latter
+  two. OKX is not usable from a region it restricts, and a VPN is not a fix:
+  it is circumvention, and the account can be closed.
+
+Kraken has no single "read only" switch, so read-only is an allowlist:
+`query-funds` (required for Balance), `query-open-trades`, `query-closed-trades`,
+`query-ledger`, `export-data`, `create-ws-token`. `modify-trades` and
+`close-trades` count as trade; `withdraw-funds`, `add-withdraw-address` and
+`update-withdraw-address` count as withdraw; `add-funds`, `earn-funds` and any
+unknown permission are unsafe. An address permission alone is enough to refuse,
+because it can redirect a later withdrawal.
+
+The gate lives in each adapter's `spot_balances()`, not only in `check-keys`:
+every balance read asks the exchange for the key's scopes first and refuses
+unless the key can read and nothing unsafe is granted. A missing permission
+field, an API error, an unreadable body or an absent credential also refuses;
+none is treated as a pass. `monitor check-keys` reports the same verdict and
+exits non-zero naming each offending scope.
+
+Credentials go in `.env`: `KRAKEN_API_KEY` and `KRAKEN_API_SECRET` (the base64
+private key), or `OKX_API_KEY`, `OKX_API_SECRET` and `OKX_API_PASSPHRASE`. Only
+the selected exchange's variables are read.
+
+Region comes before keys. On 5 Dec 2026 both `kraken.com` and
+`api.kraken.com/0/private/GetApiKeyInfo` answered a browser in Iran with
+"Access Denied: you're visiting this site from a restricted country", before any
+credential existed. Kraken lists Iran under Prohibited Regions
+(`support.kraken.com`, page updated 1 Dec 2026) and blocks the whole domain, so
+no key can be created or used from that network. A 403, a 451, or a 200 whose
+body is not JSON is reported by `_refusal` as a block, never as a key problem. A VPN is not a fix: it puts the account in breach
+of the venue's own eligibility terms, which is a closure and frozen-funds risk
+rather than a bypass. On a blocked network `enabled: false` is the correct
+setting and the portfolio stays on-chain only.
+
+No balance is read until the gate passes. The adapters stop at the interface and
+the gate: `monitor once` never calls `spot_balances()`, so no exchange balance
+enters the portfolio total. That is the intended shape while these venues are
+unreachable, not unfinished wiring.
 
 ## Keep it running
 
