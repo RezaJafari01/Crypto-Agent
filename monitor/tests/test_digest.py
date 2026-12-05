@@ -155,6 +155,23 @@ def test_undelivered_alerts_are_only_those_past_the_retry_window(cfg_with_rates)
     assert {row["rule"] for row in rows} == {"old_failed", "old_unsent"}
 
 
+def test_a_superseded_alert_keeps_its_row_but_stops_being_a_gap(cfg_with_rates):
+    """A failure that was later fixed is history: never sent, but not an open gap."""
+    with Store(cfg_with_rates.db_path) as store:
+        fixed = _insert_alert(store, "balance_fetch_failed", 25 * 60, "unsent")
+        store.set_delivery(fixed, False, "superseded")
+        still_open = _insert_alert(store, "old_unsent", 25 * 60, "unsent")
+
+    with Store(cfg_with_rates.db_path) as store:
+        rows = store.undelivered_alerts()
+        kept = store.conn.execute(
+            "SELECT * FROM alerts WHERE id=?", (fixed,)
+        ).fetchone()
+
+    assert [row["id"] for row in rows] == [still_open]
+    assert (kept["delivered"], kept["delivery"]) == (0, "superseded")
+
+
 def test_a_never_delivered_alert_is_named_with_its_age(cfg_with_rates, seeded):
     with Store(cfg_with_rates.db_path) as store:
         _insert_alert(store, "balance_fetch_failed", 25 * 60, "unsent")
