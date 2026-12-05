@@ -95,7 +95,12 @@ governance:
 # absent or the endpoint is down, the templated summary is sent instead.
 # OPENAI_API_KEY lives in monitor/.env.
 digest:
-  model: gpt-4o-mini
+  # A digest is short prose over a few hundred tokens: gpt-5.4-mini writes it for
+  # well under a cent a day ($0.75 / $4.50 per 1M input/output tokens). A nano
+  # model is cheaper still but drops figures more often, and each rejection here
+  # costs a second call and then the template. Any OpenAI-compatible endpoint and
+  # model name works; the reply is checked against the snapshot either way.
+  model: gpt-5.4-mini
   api_url: https://api.openai.com/v1/chat/completions
   timeout_seconds: 45
   weekly_day: 1                   # ISO weekday 1 = Monday: review + proposals

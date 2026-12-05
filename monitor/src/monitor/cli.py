@@ -535,6 +535,17 @@ def cmd_status(cfg: Config) -> int:
                 f"undelivered        {len(lost)} alert(s), oldest {age:.1f}h ago,"
                 " never delivered"
             )
+        when = last_digest(store)
+        if when is None:
+            print(f"{'last digest':<20}never sent (no record in this database)")
+        else:
+            stamp, age = when
+            print(f"{'last digest':<20}{stamp} ({age:.1f}h ago)")
+            if age > DIGEST_STALE_HOURS:
+                print(
+                    f"{'digest overdue':<20}nothing sent for {age:.0f}h;"
+                    " the 08:00 job may not be running"
+                )
         recent = store.recent_alerts(3)
         if not recent:
             print("last alert         none stored")
@@ -727,6 +738,22 @@ def _env(name: str) -> str:
 
 
 # -------------------------------------------------------------- digest
+DIGEST_STALE_HOURS = 26.0   # one digest a day, plus two hours of slack
+
+
+def last_digest(store: Store) -> tuple[str, float] | None:
+    """When a digest was last sent from here and how many hours ago, or None.
+
+    Recorded only after Telegram accepts the message, so a digest that failed to
+    send leaves the previous timestamp in place and the age keeps growing.
+    """
+    row = store.latest_snapshot("sent", source="digest")
+    if row is None:
+        return None
+    age = (parse_iso(utc_now()) - parse_iso(row["time"])).total_seconds() / 3600
+    return row["time"], age
+
+
 def _weekly_day(cfg: Config) -> bool:
     """Whether today is the digest's weekly day, in the schedule's own timezone."""
     from datetime import datetime
@@ -781,6 +808,7 @@ def cmd_digest(cfg: Config, force_governance: bool = False) -> int:
         except NotifyError as exc:
             return _fail(str(exc))
 
+        store.record_snapshot("digest", "sent", 1, "COUNT", utc_now())
         for row in pending:
             store.set_delivery(int(row["id"]), True, "ok")
             store.mark_rule_fired(row["rule"])

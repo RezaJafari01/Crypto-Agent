@@ -377,7 +377,9 @@ def _ask(cfg: Config, payload: dict, correction: str = "") -> str:
     ]
     if correction:
         messages.append({"role": "user", "content": correction})
-    body = {"model": cfg.digest.model, "messages": messages, "temperature": 0.2}
+    # No temperature: the GPT-5 family rejects any value but the default on
+    # reasoning models, and a 400 here would silently cost every digest its prose.
+    body = {"model": cfg.digest.model, "messages": messages}
     try:
         resp = requests.post(
             cfg.digest.api_url,

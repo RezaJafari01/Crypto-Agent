@@ -79,7 +79,7 @@ class GovernanceSpace:
 class DigestSettings:
     """How the digest is written: a model if one is reachable, a template if not."""
 
-    model: str = "gpt-4o-mini"
+    model: str = "gpt-5.4-mini"
     api_url: str = "https://api.openai.com/v1/chat/completions"
     timeout_seconds: float = 45.0
     weekly_day: int = 1                # ISO weekday the weekly review and proposals go out
