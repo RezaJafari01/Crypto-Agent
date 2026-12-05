@@ -55,6 +55,7 @@ class Thresholds:
     max_alerts_per_hour: int
     cooldown_minutes: int
     lp_range_margin_ticks: int = 100   # re-entry must clear the band edge by this much
+    lp_range_warn_fraction: float = 0.05  # warn this far from an edge, as a share of price
     lp_apr_drop_fraction: float = 0.5  # collapse: fee apr at most half its 7-day median
     lp_apr_drop_points: float = 0.005  # ...and at least 0.5 points (0.5%) below it
     lp_apr_hold_reads: int = 4         # consecutive poll reads before it speaks
@@ -267,6 +268,7 @@ def load_config(path: str | os.PathLike | None = None) -> Config:
         max_alerts_per_hour=int(_require(th, "max_alerts_per_hour", "thresholds")),
         cooldown_minutes=int(_require(th, "cooldown_minutes", "thresholds")),
         lp_range_margin_ticks=int(th.get("lp_range_margin_ticks", 100)),
+        lp_range_warn_fraction=float(th.get("lp_range_warn_fraction", 0.05)),
         lp_apr_drop_fraction=float(th.get("lp_apr_drop_fraction", 0.5)),
         lp_apr_drop_points=float(th.get("lp_apr_drop_points", 0.005)),
         lp_apr_hold_reads=int(th.get("lp_apr_hold_reads", 4)),
@@ -280,6 +282,8 @@ def load_config(path: str | os.PathLike | None = None) -> Config:
     )
     if thresholds.lp_range_margin_ticks < 0:
         raise ConfigError("thresholds.lp_range_margin_ticks must not be negative")
+    if not 0 < thresholds.lp_range_warn_fraction < 0.5:
+        raise ConfigError("thresholds.lp_range_warn_fraction must be between 0 and 0.5")
     if not 0 < thresholds.lp_apr_drop_fraction < 1:
         raise ConfigError("thresholds.lp_apr_drop_fraction must be between 0 and 1")
     if thresholds.lp_apr_drop_points <= 0:
