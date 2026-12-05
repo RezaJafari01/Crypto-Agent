@@ -134,9 +134,13 @@ def test_source_down_says_unavailable_and_arms_nothing(monkeypatch, capsys, cfg)
     assert "balances    unavailable as of" in out
 
     with Store(cfg.db_path) as store:
-        # Only the basis marker: this program's own row, not a fetched price or
-        # balance. No lp venue is configured, so no lp marker is written either.
-        assert store.snapshot_count() == 1
+        # Only this program's own markers: the portfolio basis and the block the
+        # wallet-log watch starts from. A first scan skips nothing, so no gap row
+        # is written. None of these is a fetched price or balance. No lp venue is
+        # configured, so no lp marker is written either.
+        assert store.snapshot_count() == 2
+        assert store.latest_snapshot("scan_block", source="wallet_events") is not None
+        assert store.latest_snapshot("scan_gap", source="wallet_events") is None
         assert store.latest_snapshot("total_value_usd", source="portfolio") is None
         assert store.failures("defillama") == 1
         assert store.failures("wallet:trust_wallet") == 1

@@ -25,12 +25,16 @@ from . import __version__
 from .config import Config
 from .fetch.gas import SOURCE as GAS_SOURCE, settings as gas_settings
 from .fetch.governance import Proposal
+from .fetch.wallet_events import SOURCE as WALLET_EVENTS_SOURCE
 from .fetch.yields import TB_SOURCE
 from .store import Store, iso, parse_iso, utc_now
 
 FOOTER = "Automated summary, not advice."
 USER_AGENT = f"crypto-monitor/{__version__} (read-only)"
 MAX_SENTENCES = 8
+# A pending block range stays on record this long: long enough for the next
+# daily digest to name it, short enough not to nag.
+GAP_REPORT_HOURS = 26
 
 # A figure, with the minus in front of it when the minus is a sign. A hyphen
 # joining two figures ("4.21-4.22") is punctuation, not a sign, so it stays out.
@@ -589,9 +593,24 @@ def compose(
 
 
 def gaps_from_status(store: Store) -> list[str]:
-    """Sources whose last read failed, for the 'unavailable' sentence."""
-    return [
+    """What the digest must name as incomplete: failed reads and unread ranges.
+
+    A failed source is its own row. A wallet-log scan that succeeded but left
+    blocks behind its per-poll chunk cap is not a failure row — it never stopped
+    being readable — so it is carried in its own marker and named here. Without
+    that, a backlog would look exactly like a quiet scan.
+    """
+    gaps = [
         row["source"]
         for row in store.fetch_status()
         if int(row["consecutive_failures"]) > 0
     ]
+    skipped = store.latest_snapshot("scan_gap", source=WALLET_EVENTS_SOURCE)
+    if skipped is not None and int(skipped["value"]) > 0:
+        age = parse_iso(utc_now()) - parse_iso(skipped["time"])
+        if age <= timedelta(hours=GAP_REPORT_HOURS):
+            gaps.append(
+                f"wallet logs ({int(skipped['value'])} block(s) not scanned"
+                f" at {skipped['time']})"
+            )
+    return gaps

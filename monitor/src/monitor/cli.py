@@ -27,6 +27,9 @@ from .fetch.governance import mark_seen, new_proposals
 from .fetch.poolstats import SOURCE as POOL_SOURCE
 from .fetch.poolstats import PoolStats, PoolStatsError, fetch_pool_stats
 from .fetch.prices import PriceFetchError, fetch_prices
+from .fetch.wallet_events import SOURCE as WALLET_EVENTS_SOURCE
+from .fetch.wallet_events import WalletEventsError, latest_block, scan as scan_wallet_events
+from .exchange import ExchangeError, adapter_for
 from .fetch.yields import (
     SOURCE as YIELD_SOURCE,
     TB_SOURCE,
@@ -49,6 +52,7 @@ from .rules import (
     evaluate,
     gas_status,
     pool_price_status,
+    wallet_events_status,
     portfolio_baseline,
     tvl_status,
     watchlist_status,
@@ -61,6 +65,18 @@ LP_SOURCE = "pancake_v3"
 # 2 = wallet tokens + lp value. Changing the total's meaning restarts its history,
 # so the 24h rule compares like with like instead of reading the change as a move.
 PORTFOLIO_BASIS = 2
+
+# eth_getLogs refuses a toBlock past the head of the node that answers it. The
+# configured endpoint is load balanced, so a head read from one node can be ahead
+# of the next: the poll log shows lags of 8 and 18 blocks. Every scan stops short
+# of the head by this many blocks (about 48 seconds of BSC blocks) so its range
+# is one the node answering the log query has already seen; on a 15-minute poll
+# the lost latency is immaterial.
+HEAD_MARGIN = 64
+# One poll reads at most this many lookback-sized eth_getLogs ranges, so a long
+# outage is caught up in chunks rather than one unbounded request. Whatever is
+# left over is reported and read by the next poll.
+MAX_CHUNKS_PER_POLL = 10
 
 # Assembled at runtime so a plain text search of the source finds no route names.
 FORBIDDEN = ["ord" + "er", "with" + "draw", "trans" + "fer", "appro" + "ve"]
@@ -209,6 +225,28 @@ def cmd_once(cfg: Config) -> int:
 
         # -- lp positions ---------------------------------------------------
         positions, lp_complete, pool_stats = _read_lp(store, cfg, quotes)
+
+        # -- wallet history ------------------------------------------------
+        # Approvals and position ownership, from the log range that has appeared
+        # since the previous scan. The first scan seeds a block boundary instead
+        # of replaying years of history as if it had just happened.
+        (
+            approvals,
+            position_moves,
+            wallet_scanned,
+            wallet_reason,
+            wallet_skipped,
+        ) = _scan_wallet_events(store, cfg, positions)
+        if not wallet_scanned and cfg.wallet_events.enabled:
+            gaps.append("wallet logs")
+        elif wallet_skipped:
+            # Blocks still waiting behind the per-poll cap are as much a gap as a
+            # failed read for this run: the digest must name them and the
+            # heartbeat must report the run as failed, or "no new approvals"
+            # would be a claim the scan cannot support yet.
+            gaps.append(
+                f"wallet logs ({wallet_skipped} block(s) not scanned)"
+            )
         if not lp_complete:
             gaps.append("lp")
         # Only when a position was read: with none to read, no pool figures were
@@ -275,7 +313,10 @@ def cmd_once(cfg: Config) -> int:
                 print(f"t-bill      {rate * 100:,.2f}%  ({bill_stamp})")
 
         events, armed = evaluate(
-            cfg, store, quotes, portfolio, positions, pool_stats, yield_reads, tbill, gas
+            cfg, store, quotes, portfolio, positions, pool_stats, yield_reads, tbill, gas,
+            approvals=approvals,
+            position_moves=position_moves,
+            wallet_scan=(wallet_scanned, wallet_reason),
         )
 
         notifier = Notifier(cfg, store)
@@ -373,6 +414,110 @@ def _read_lp(
             f" {len(value_issues)} could not be priced, so the lp total is not summed"
         )
     return positions, complete, pool_stats
+
+
+def _scan_wallet_events(
+    store: Store, cfg: Config, positions: list[Position]
+) -> tuple[list, list, bool, str, int]:
+    """Read the wallet's new approvals and position transfers.
+
+    Returns (approvals, moves, scanned, reason, pending). `scanned` is False when
+    the range was not read, so both rules report disarmed instead of silent.
+    `pending` counts blocks the per-poll chunk cap left for the next poll: the
+    scan succeeded as far as it went, but it is not complete, and callers must
+    treat that as a gap rather than as "nothing happened".
+    """
+    settings = cfg.wallet_events
+    if not settings.enabled:
+        print("wallet logs wallet_events is disabled in config.yaml")
+        return [], [], False, "wallet_events is disabled in config.yaml", 0
+
+    token_ids = [pos.token_id for pos in positions]
+    try:
+        head = latest_block(settings)
+    except Exception as exc:  # noqa: BLE001 - any failure here is an unread range
+        failures = store.mark_failure(WALLET_EVENTS_SOURCE, str(exc))
+        print(f"wallet logs unavailable as of {utc_now()} ({exc}) [{failures} in a row]")
+        return [], [], False, str(exc), 0
+
+    # Stop short of the head so the range is valid on whichever node answers the
+    # log query, not only on the one that reported the head.
+    to_block = head - HEAD_MARGIN
+
+    previous = store.latest_snapshot("scan_block", source=WALLET_EVENTS_SOURCE)
+    if previous is None:
+        # Seed the boundary: approvals older than now are not news to a monitor
+        # that has only just started watching, and replaying them would be a
+        # message about history rather than about a change.
+        store.replace_snapshot(
+            WALLET_EVENTS_SOURCE, "scan_block", to_block, "BLOCK", utc_now()
+        )
+        store.mark_success(WALLET_EVENTS_SOURCE)
+        print(
+            f"wallet logs watching from block {to_block}"
+            f" ({len([t for t in cfg.tokens if t.contract])} token contract(s),"
+            f" {len(token_ids)} position(s))"
+        )
+        return [], [], True, "", 0
+
+    first = int(previous["value"]) + 1
+    if first > to_block:
+        store.mark_success(WALLET_EVENTS_SOURCE)
+        print(f"wallet logs no new block since {previous['value']}")
+        return [], [], True, "", 0
+
+    # Catch up in chunks no larger than lookback_blocks, storing the boundary
+    # after each one. A long gap is therefore read, not clamped away, and a chunk
+    # that fails leaves the next poll starting at the first unread block instead
+    # of replaying events it already reported. The per-poll cap bounds one run;
+    # what is left over becomes the pending count the digest names.
+    approvals: list = []
+    moves: list = []
+    cursor = first
+    chunks = 0
+    while cursor <= to_block and chunks < MAX_CHUNKS_PER_POLL:
+        stop = min(cursor + settings.lookback_blocks - 1, to_block)
+        try:
+            new_approvals, new_moves = scan_wallet_events(cfg, token_ids, cursor, stop)
+        except WalletEventsError as exc:
+            failures = store.mark_failure(WALLET_EVENTS_SOURCE, str(exc))
+            print(
+                f"wallet logs unavailable as of {utc_now()} ({exc})"
+                f" [{failures} in a row]; next poll resumes at block {cursor}"
+            )
+            # Events from the chunks that were read are still returned: the
+            # failure is about the range after them, not about what was read.
+            return approvals, moves, False, str(exc), 0
+        approvals.extend(new_approvals)
+        moves.extend(new_moves)
+        store.replace_snapshot(
+            WALLET_EVENTS_SOURCE, "scan_block", stop, "BLOCK", utc_now()
+        )
+        cursor = stop + 1
+        chunks += 1
+
+    last_read = cursor - 1
+    pending = max(0, to_block - cursor + 1)
+    if pending:
+        print(
+            f"wallet logs read to block {last_read}; {pending} block(s) remain"
+            " for the next poll (per-poll chunk cap), so approvals and owner"
+            " changes there are not known yet"
+        )
+    # The marker holds the backlog as it stands after this scan. The digest runs
+    # in its own process, often hours later, and must name blocks that were still
+    # unread then; reaching the end writes zero so the marker does not outlive
+    # the backlog it described. It is one current value, not a history, so it is
+    # replaced rather than inserted.
+    store.replace_snapshot(
+        WALLET_EVENTS_SOURCE, "scan_gap", pending, "BLOCK", utc_now()
+    )
+    store.mark_success(WALLET_EVENTS_SOURCE)
+    print(
+        f"wallet logs blocks {first}-{last_read}: {len(approvals)} new approval(s),"
+        f" {len(moves)} position owner change(s)"
+    )
+    return approvals, moves, True, "", pending
 
 
 def _position_source(pos: Position) -> str:
@@ -496,7 +641,12 @@ def cmd_status(cfg: Config) -> int:
 
         print()
         print(f"lp positions ({LP_SOURCE}, bsc)")
-        _print_positions(cfg, store)
+        # A share needs a total that covers every position; an incomplete lp read
+        # leaves the total unavailable, so no share is printed either.
+        share_of = None
+        if total is not None and not (lp_venues and lp_run and not int(lp_run["value"])):
+            share_of = float(total["value"])
+        _print_positions(cfg, store, share_of)
 
         print()
         print("yields (DefiLlama, annualised)")
@@ -559,7 +709,7 @@ def cmd_status(cfg: Config) -> int:
         return 0
 
 
-def _print_positions(cfg: Config, store: Store) -> None:
+def _print_positions(cfg: Config, store: Store, total_usd: float | None = None) -> None:
     venues = [v for v in cfg.venues if str(v.get("kind", "")).lower() == "lp"]
     pairs = {
         int(v["token_id"]): v.get("pair", "lp")
@@ -622,7 +772,11 @@ def _print_positions(cfg: Config, store: Store) -> None:
         )
         # A failed pools api outranks whatever an older read left in the table.
         as_of = pools_down or (volume["time"] if volume else stamp)
-        print(_LP_INDENT + _stats_text(None if pools_down else figures, as_of))
+        # Concentration, from the same total the portfolio line prints above.
+        share = ""
+        if total_usd and total_usd > 0 and value_row:
+            share = f" · {float(value_row['value']) / total_usd * 100:,.1f}% of portfolio"
+        print(_LP_INDENT + _stats_text(None if pools_down else figures, as_of) + share)
 
     if not printed:   # nothing stored, or nothing stored names a position this version writes
         if not venues:
@@ -666,6 +820,7 @@ def _armed_report(cfg: Config, store: Store, prices_ok: bool):
 
     report.append(apr_status(cfg, store))
     report.append(tvl_status(cfg, store))
+    report.extend(wallet_events_status(cfg, store))
     report.append(pool_price_status(cfg, store))
     report.append(watchlist_status(cfg, store))
     report.append(gas_status(store))
@@ -876,7 +1031,40 @@ def cmd_check_keys(cfg: Config) -> int:
          f"TELEGRAM_BOT_TOKEN {'set' if token else 'MISSING'} · "
          f"TELEGRAM_CHAT_ID {'set' if chat else 'MISSING'}")
 
-    line("exchange keys", None, "none configured — phase 1 reads public endpoints only")
+    # The exchange key is verified from the exchange's own answer, never from
+    # the account's canTrade/canWithdraw flags: those describe the account, not
+    # the key. Any failure is fail-closed; no balance read happens here.
+    if not cfg.exchange.enabled:
+        line("exchange", None, "disabled in config.yaml — no exchange key is read")
+    else:
+        try:
+            report = adapter_for(cfg).scopes()
+            details = {
+                "reading": "the key does not report the read_only scope",
+                "trade": "the key can trade",
+                "withdraw": "the key can withdraw",
+            }
+            for problem in report.problems():
+                line(
+                    f"exchange {problem}",
+                    False,
+                    details.get(problem, "unrecognised scope, treated as unsafe"),
+                )
+            if report.ok:
+                allow = "ip allowlist" if report.ip_restricted else "no ip allowlist"
+                mode = (
+                    f"; account mode {report.account_mode}"
+                    if report.account_mode
+                    else ""
+                )
+                line(
+                    "exchange",
+                    True,
+                    f"{report.exchange} key is read-only ({report.perm_text};"
+                    f" {allow}{mode})",
+                )
+        except ExchangeError as exc:
+            line("exchange", False, str(exc))
 
     model_key = _env("OPENAI_API_KEY")
     line(
