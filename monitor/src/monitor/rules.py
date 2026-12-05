@@ -1,5 +1,5 @@
 """Eight rules, no more: stablecoin off-peg, 24h portfolio move, failing balance
-fetch, an LP position crossing its range boundary, a pool's fee apr collapsing
+fetch, an LP position approaching or crossing its range boundary, a pool's fee apr collapsing
 under a position, a pool's tvl dropping, a pool's own price drifting from the
 market spot price, and a watchlist price level crossing.
 
@@ -15,7 +15,7 @@ from typing import Any
 
 from .config import Config
 from .fetch.gas import SOURCE as GAS_SOURCE, GasRead
-from .fetch.lp import Position
+from .fetch.lp import Position, band_distance, band_zone
 from .fetch.poolstats import SOURCE as POOL_SOURCE, PoolStats
 from .fetch.prices import Quote
 from .fetch.wallet_events import SOURCE as WALLET_EVENTS_SOURCE, Approval, PositionMove
@@ -26,6 +26,7 @@ RULE_DEPEG = "stablecoin_depeg"
 RULE_PORTFOLIO = "portfolio_move_24h"
 RULE_BALANCE = "balance_fetch_failed"
 RULE_RANGE = "lp_range"
+RULE_RANGE_NEAR = "lp_range_near"
 RULE_APR = "lp_fee_apr_collapse"
 RULE_TVL = "pool_tvl_drop_24h"
 RULE_POOL_PRICE = "pool_price_deviation"
@@ -94,6 +95,11 @@ def _median(values: list[float]) -> float:
 
 def _pct(fraction: float, places: int = 2) -> str:
     return f"{fraction * 100:,.{places}f}%"
+
+
+def _clock(timestamp: str) -> str:
+    """The time of day from a stored ISO timestamp, for a one-line message."""
+    return f"{timestamp[11:16]}Z" if len(timestamp) >= 16 else timestamp
 
 
 def _seen_recently(store: Store, fingerprint: str, cooldown_minutes: int) -> bool:
@@ -251,59 +257,108 @@ def _balance_events(cfg: Config, store: Store) -> tuple[list[Event], Armed]:
     ], Armed(rule, True)
 
 
-def _range_events(cfg: Config, positions: list[Position]) -> list[Event]:
-    """Speak only when a position crosses a boundary, not on every poll.
+def _range_events(
+    cfg: Config, store: Store, positions: list[Position]
+) -> tuple[list[Event], Armed]:
+    """Speak only when a position changes state, not on every poll.
 
     The previous read is the state, so a position that has been out of range for
     a week stays quiet. Re-entry has to clear the band edge by lp_range_margin_ticks
     so a price oscillating on the boundary cannot produce a stream of alerts.
+
+    The near-edge warning is state-driven too: it speaks on the poll that carries
+    the price into the lp_range_warn_fraction window of either edge, and stays
+    silent while it sits there. Inside the band is the only place it makes sense;
+    once a position is outside, the crossing rule is the one with something to say.
+    Unlike a crossing, it also speaks on a first read that already finds the price
+    in the window: there is history missing, not a fact missing, and the position
+    is near an edge right now.
     """
     margin = cfg.thresholds.lp_range_margin_ticks
+    warn = cfg.thresholds.lp_range_warn_fraction
     events: list[Event] = []
 
     for pos in positions:
-        if pos.was_in_range is None:
-            continue  # first read only seeds the state: nothing has changed yet
-
-        if pos.was_in_range:
-            now_in = pos.in_range
-        else:
-            inner_low, inner_high = pos.tick_lower + margin, pos.tick_upper - margin
-            if inner_low < inner_high:
-                now_in = pos.in_range and inner_low < pos.tick < inner_high
-            else:
+        crossed = False
+        if pos.was_in_range is not None:
+            if pos.was_in_range:
                 now_in = pos.in_range
+            else:
+                inner_low, inner_high = pos.tick_lower + margin, pos.tick_upper - margin
+                if inner_low < inner_high:
+                    now_in = pos.in_range and inner_low < pos.tick < inner_high
+                else:
+                    now_in = pos.in_range
 
-        if now_in == pos.was_in_range:
+            if now_in != pos.was_in_range:
+                crossed = True
+                band = f"{pos.tick_lower}…{pos.tick_upper}"
+                value = f", value {_money(pos.value_usd)}" if pos.value_usd is not None else ""
+                if now_in:
+                    headline = f"LP #{pos.token_id} {pos.pair} is back inside its range"
+                    detail = f"tick {pos.tick} is inside the band {band} again (pool {pos.pool})"
+                    meaning = "The position earns fees again while the price stays in this band."
+                else:
+                    side = "below" if pos.tick < pos.tick_lower else "above"
+                    headline = f"LP #{pos.token_id} {pos.pair} left its range"
+                    detail = f"tick {pos.tick} is {side} the band {band} (pool {pos.pool})"
+                    meaning = (
+                        "Outside its band the position stops earning fees and holds one of the "
+                        "two tokens instead of both. Worth checking whether the price moved for "
+                        "a reason before deciding anything."
+                    )
+
+                events.append(
+                    Event(
+                        rule=RULE_RANGE,
+                        severity="digest",
+                        fingerprint=f"lp_range:{pos.token_id}:{'in' if now_in else 'out'}",
+                        message=(
+                            f"{headline}\n{detail}, read {pos.observed_at}{value}\n{meaning}"
+                        ),
+                    )
+                )
+
+        # A crossing already says the important thing, so a position that has
+        # just re-entered near an edge does not get a second message for it.
+        if crossed:
+            continue
+        zone = band_zone(pos.tick, pos.tick_lower, pos.tick_upper, warn)
+        if zone == 0 or zone == pos.prior_edge_zone:
             continue
 
-        band = f"{pos.tick_lower}…{pos.tick_upper}"
-        value = f", value {_money(pos.value_usd)}" if pos.value_usd is not None else ""
-        if now_in:
-            headline = f"LP #{pos.token_id} {pos.pair} is back inside its range"
-            detail = f"tick {pos.tick} is inside the band {band} again (pool {pos.pool})"
-            meaning = "The position earns fees again while the price stays in this band."
+        lower, upper = band_distance(pos.tick, pos.tick_lower, pos.tick_upper)
+        if zone < 0:
+            distance = lower
+            where = "above its lower edge"
+            fingerprint = f"lp_near:{pos.token_id}:low"
         else:
-            side = "below" if pos.tick < pos.tick_lower else "above"
-            headline = f"LP #{pos.token_id} {pos.pair} left its range"
-            detail = f"tick {pos.tick} is {side} the band {band} (pool {pos.pool})"
-            meaning = (
-                "Outside its band the position stops earning fees and holds one of the "
-                "two tokens instead of both. Worth checking whether the price moved for "
-                "a reason before deciding anything."
-            )
+            distance = upper
+            where = "below its upper edge"
+            fingerprint = f"lp_near:{pos.token_id}:high"
+        if _seen_recently(store, fingerprint, cfg.thresholds.cooldown_minutes):
+            continue  # the price came back into the window inside the cooldown
 
+        value = f" · {_money(pos.value_usd)}" if pos.value_usd is not None else ""
         events.append(
             Event(
-                rule=RULE_RANGE,
-                severity="digest",
-                fingerprint=f"lp_range:{pos.token_id}:{'in' if now_in else 'out'}",
+                rule=RULE_RANGE_NEAR,
+                severity="warn",
+                fingerprint=fingerprint,
                 message=(
-                    f"{headline}\n{detail}, read {pos.observed_at}{value}\n{meaning}"
+                    f"LP #{pos.token_id} {pos.pair} is {_pct(distance)} {where}\n"
+                    f"tick {pos.tick} · band {pos.tick_lower}…{pos.tick_upper}"
+                    f"{value} · read {_clock(pos.observed_at)}\n"
+                    f"Still in range and earning fees; past the edge it holds one token."
                 ),
             )
         )
-    return events
+
+    if positions:
+        state = Armed(RULE_RANGE_NEAR, True)
+    else:
+        state = Armed(RULE_RANGE_NEAR, False, "no lp position state this run")
+    return events, state
 
 
 def _pool_health_events(
@@ -1101,7 +1156,8 @@ def evaluate(
     balance_events, balance_state = _balance_events(cfg, store)
     events.extend(balance_events)
 
-    events.extend(_range_events(cfg, list(positions)))
+    range_events, near_state = _range_events(cfg, store, list(positions))
+    events.extend(range_events)
     range_state = (
         Armed(RULE_RANGE, True) if positions
         else Armed(RULE_RANGE, False, "no lp position state this run")
@@ -1135,6 +1191,7 @@ def evaluate(
     ]
 
     return events, [
-        depeg_state, portfolio_state, balance_state, range_state, apr_state,
-        *health_states, watch_state, *rate_states, *wallet_states, gas_state,
+        depeg_state, portfolio_state, balance_state, range_state, near_state,
+        apr_state, *health_states, watch_state, *rate_states, *wallet_states,
+        gas_state,
     ]

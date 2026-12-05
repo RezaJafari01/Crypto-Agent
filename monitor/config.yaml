@@ -50,6 +50,10 @@ thresholds:
   portfolio_move_24h: 0.10        # 10% in 24h
   balance_failures_to_alert: 2    # consecutive failures
   lp_range_margin_ticks: 100      # re-entry must clear the band edge by this many ticks
+  # Warn while there is still time to act: a position whose price comes within
+  # this share of either band edge speaks once, then stays quiet while it sits
+  # there. 0.05 = 5% of the current price, the unit the pool page shows.
+  lp_range_warn_fraction: 0.05
   # Pool fee apr collapse (digest tier). Fires when a pool one of your positions
   # sits in falls to half its own 7-day median apr, by at least 0.5 points, and
   # stays there for 4 consecutive reads (~1h at 15-min polling).

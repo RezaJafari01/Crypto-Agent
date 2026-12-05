@@ -20,7 +20,7 @@ from .digest import (
     weekly_review,
 )
 from .fetch.balances import BalanceFetchError, fetch_balances
-from .fetch.lp import LPFetchError, Position, apply_prices, fetch_positions
+from .fetch.lp import LPFetchError, Position, apply_prices, band_zone, fetch_positions
 from .fetch.gas import SOURCE as GAS_SOURCE, GasFetchError, fetch_gas_price, gas_read
 from .fetch.gas import settings as gas_settings
 from .fetch.governance import mark_seen, new_proposals
@@ -46,6 +46,7 @@ from .rules import (
     RULE_DEPEG,
     RULE_PORTFOLIO,
     RULE_RANGE,
+    RULE_RANGE_NEAR,
     apr_status,
     compact_usd,
     daily_series,
@@ -382,6 +383,8 @@ def _read_lp(
     for pos in positions:
         prev = store.latest_snapshot("in_range", source=_position_source(pos))
         pos.was_in_range = bool(prev["value"]) if prev else None
+        prev_zone = store.latest_snapshot("edge_zone", source=_position_source(pos))
+        pos.prior_edge_zone = int(prev_zone["value"]) if prev_zone else None
 
     value_issues = apply_prices(positions, quotes)
     pool_stats = _read_pool_stats(store, cfg, positions)
@@ -398,6 +401,16 @@ def _read_lp(
         source = _position_source(pos)
         store.record_snapshot(source, "tick", pos.tick, "TICK", observed)
         store.record_snapshot(source, "in_range", 1 if pos.in_range else 0, "BOOL", observed)
+        # Where the price sits against the band edges this read: -1 near the
+        # lower, 1 near the upper, 0 clear (or outside). The near-edge rule
+        # reads the previous value and speaks only when it changes.
+        store.record_snapshot(
+            source,
+            "edge_zone",
+            band_zone(pos.tick, pos.tick_lower, pos.tick_upper, cfg.thresholds.lp_range_warn_fraction),
+            "ZONE",
+            observed,
+        )
         store.record_snapshot(source, "amount0", pos.amount0, "TOKEN", observed)
         store.record_snapshot(source, "amount1", pos.amount1, "TOKEN", observed)
         if pos.value_usd is not None:
@@ -810,13 +823,15 @@ def _armed_report(cfg: Config, store: Store, prices_ok: bool):
         and store.has_snapshot("in_range", f"lp:%:{v['token_id']}")
     ]
     if lp_failures:
-        report.append(Armed(RULE_RANGE, False, f"lp fetch failed {lp_failures}x in a row"))
+        range_reason = f"lp fetch failed {lp_failures}x in a row"
     elif not cfg.venues:
-        report.append(Armed(RULE_RANGE, False, "no lp venue in config.yaml"))
+        range_reason = "no lp venue in config.yaml"
     elif not seeded:
-        report.append(Armed(RULE_RANGE, False, "no lp position read yet"))
+        range_reason = "no lp position read yet"
     else:
-        report.append(Armed(RULE_RANGE, True))
+        range_reason = ""
+    report.append(Armed(RULE_RANGE, not range_reason, range_reason))
+    report.append(Armed(RULE_RANGE_NEAR, not range_reason, range_reason))
 
     report.append(apr_status(cfg, store))
     report.append(tvl_status(cfg, store))

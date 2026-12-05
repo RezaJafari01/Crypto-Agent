@@ -62,10 +62,38 @@ class Position:
     value_usd: float | None = None
     fees_usd: float | None = None
     was_in_range: bool | None = None   # filled from the last stored read
+    prior_edge_zone: int | None = None  # ditto, for the near-edge warning
 
     @property
     def in_range(self) -> bool:
         return self.tick_lower <= self.tick < self.tick_upper
+
+
+def band_distance(tick: int, tick_lower: int, tick_upper: int) -> tuple[float, float]:
+    """How far the price is from each band edge, as fractions of the price now.
+
+    Measured the way a pool's position page shows it: 0.05 for the lower edge
+    means the price would have to fall 5% to reach it. Negative means the price
+    is already past that edge. The pair price is token1 per token0, the same
+    convention the pool-price rule reads ticks with.
+    """
+    return 1 - 1.0001 ** (tick_lower - tick), 1.0001 ** (tick_upper - tick) - 1
+
+
+def band_zone(tick: int, tick_lower: int, tick_upper: int, warn_fraction: float) -> int:
+    """-1 inside the lower warning window, 1 inside the upper one, 0 otherwise.
+
+    Outside the band is always 0: the crossing rule owns that state, and a
+    warning about an edge already passed would only repeat it.
+    """
+    if warn_fraction <= 0 or not tick_lower <= tick < tick_upper:
+        return 0
+    lower, upper = band_distance(tick, tick_lower, tick_upper)
+    if lower <= warn_fraction and lower <= upper:
+        return -1
+    if upper <= warn_fraction:
+        return 1
+    return 0
 
 
 # ---------------------------------------------------------------- maths
