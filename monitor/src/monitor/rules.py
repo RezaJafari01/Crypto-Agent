@@ -203,6 +203,11 @@ def _portfolio_events(
 
     direction = "up" if change > 0 else "down"
     fingerprint = f"portfolio:{direction}:{int(abs(change) * 100)}"
+    # One message per whole-percent bucket per cooldown, like every other rule here.
+    # Without this a portfolio sitting past the threshold re-alerts on every poll
+    # for as long as the 24h comparison keeps saying the same thing.
+    if _seen_recently(store, fingerprint, cfg.thresholds.cooldown_minutes):
+        return [], Armed(rule, True)
     return [
         Event(
             rule=rule,

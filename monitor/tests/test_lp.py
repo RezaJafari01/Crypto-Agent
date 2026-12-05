@@ -127,3 +127,23 @@ def test_portfolio_fires_once_the_baseline_is_a_day_old(cfg, store):
     events, armed = evaluate(cfg, store, [], (700.0, utc_now()))
     assert [(e.rule, e.severity) for e in events] == [("portfolio_move_24h", "critical")]
     assert any(a.rule == "portfolio_move_24h" and a.armed for a in armed)
+
+
+def test_portfolio_repeat_inside_the_cooldown_stays_silent(cfg, store):
+    marker = iso(parse_iso(utc_now()) - timedelta(hours=26))
+    store.record_snapshot("portfolio", "basis_version", 2, "VERSION", marker)
+    store.record_snapshot(
+        "portfolio", "total_value_usd", 600.0, "USD",
+        iso(parse_iso(utc_now()) - timedelta(hours=25)),
+    )
+
+    events, _ = evaluate(cfg, store, [], (500.0, utc_now()))
+    assert [e.fingerprint for e in events] == ["portfolio:down:16"]
+    store.record_alert(
+        "portfolio_move_24h", "critical", events[0].message, events[0].fingerprint
+    )
+
+    # Same bucket one poll later: the reader already has this news.
+    again, armed = evaluate(cfg, store, [], (499.0, utc_now()))
+    assert again == []
+    assert any(a.rule == "portfolio_move_24h" and a.armed for a in armed)
