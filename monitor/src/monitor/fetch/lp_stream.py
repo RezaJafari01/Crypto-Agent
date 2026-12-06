@@ -51,7 +51,11 @@ USER_AGENT = "crypto-monitor/0.2 (read-only)"
 # refuses: the watch would sit there looking healthy. No frame for this long
 # means the socket is treated as dead and re-opened.
 SUBSCRIBE_SECONDS = 20.0
-MAX_BACKOFF = 60.0
+# The free public endpoints rate-limit us (dRPC says so in as many words), and
+# hammering a limit is how a node bans the socket for good. Five minutes is
+# still far inside the poll's cadence, so a lane that is waiting here costs
+# latency, never coverage.
+MAX_BACKOFF = 300.0
 
 
 class StreamError(Exception):
