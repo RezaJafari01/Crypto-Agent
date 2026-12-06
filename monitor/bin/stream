@@ -1,0 +1,162 @@
+#!/usr/bin/env bash
+# Usage: monitor/bin/stream [start|stop|status|run]   (default: start)
+#
+# Keeps the websocket fast lane running: each pool's own Swap events, evaluated
+# the moment they are published instead of at the next 15-minute poll.
+#
+# A dead stream costs latency, not coverage: the poll still reads amounts, fees
+# and pool health, just up to 15 minutes later. That is why this is supervised
+# by bin/watchdog rather than by anything that treats a stop as an incident —
+# but it is supervised, because "nobody noticed the lane was down for six hours"
+# is the failure mode this machine actually has (no init system, so nothing here
+# restarts itself after a reboot).
+#
+# The contract with the watchdog is the `stream.wanted` marker:
+#   * `start` creates it, so a stream that died is restarted without a human.
+#   * `stop` removes it, so a deliberate stop stays stopped — the watchdog must
+#     not fight the person who just turned the lane off to test something.
+# The marker lives in the state directory, not logs/, so it survives a reboot:
+# after a restore nothing is running, and the marker is the only record that the
+# lane is supposed to be.
+#
+# `stop` sends TERM and the program exits without touching the heartbeat: the
+# fast lane is not a scheduled run, and stopping it is not a failure.
+set -euo pipefail
+
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+LOG="$DIR/logs/stream.log"
+PIDFILE="$HOME/.local/share/crypto-monitor/stream.pid"
+# Read by bin/watchdog: present means this lane is supposed to be running.
+WANTED="${PIDFILE%/*}/stream.wanted"
+MAX_LOG_BYTES="${MAX_LOG_BYTES:-4194304}"   # rotate past 4 MiB, keeping one older file
+KEEP_ROTATED=2
+
+# A recorded pid proves nothing on its own: after a restore it can belong to an
+# unrelated process, and a stopped one lingers as a zombie here (pid 1 is not
+# an init, so nobody reaps it) while still answering kill -0. Trust a pid only
+# while it is alive, not a zombie, and actually running `monitor watch`.
+is_stream() {
+  local state
+  state="$(ps -p "$1" -o stat= 2>/dev/null)" || return 1
+  [ -n "$state" ] || return 1
+  case "$state" in Z*) return 1 ;; esac
+  ps -p "$1" -o args= 2>/dev/null | grep -qE 'monitor watch$'
+}
+
+running() {
+  [ -f "$PIDFILE" ] || return 1
+  local pid
+  pid="$(cat "$PIDFILE" 2>/dev/null)" || return 1
+  [ -n "$pid" ] && is_stream "$pid"
+}
+
+# The schedule's rotator handles poll.log and supercronic.log under the poll
+# lock; this log is written by a process that holds no lock, so it is rotated
+# here instead, at the one moment nobody is writing to it.
+rotate_log() {
+  local size stamp
+  [ -f "$LOG" ] || return 0
+  size="$(stat -c %s "$LOG" 2>/dev/null || echo 0)"
+  [ "$size" -ge "$MAX_LOG_BYTES" ] || return 0
+  stamp="$(date -u +%Y%m%dT%H%M%S)"
+  mv -f "$LOG" "$LOG.$stamp"
+  # Keep the newest few; a stream that has run for months should not fill the disk.
+  ls -1t "$LOG".* 2>/dev/null | tail -n +$(( KEEP_ROTATED + 1 )) | while read -r old; do
+    rm -f "$old"
+  done
+  echo "rotated the stream log to $LOG.$stamp"
+}
+
+start() {
+  # Written before the launch, and kept even when the launch fails: "wanted" is
+  # a statement about intent, and a stream that will not start is exactly the
+  # thing the watchdog should keep trying.
+  mkdir -p "$DIR/logs" "${PIDFILE%/*}"
+  : > "$WANTED"
+  if running; then
+    echo "already watching swaps as $(cat "$PIDFILE")"
+    return 0
+  fi
+  rm -f "$PIDFILE"
+  rotate_log >> "$LOG" 2>&1 || true
+  # Detached from this shell, output to the log: the stream outlives the command
+  # that started it, and nobody is watching a terminal.
+  setsid nohup "$DIR/bin/monitor" watch >> "$LOG" 2>&1 < /dev/null &
+  echo $! > "$PIDFILE"
+  for _ in $(seq 1 20); do
+    if running; then
+      echo "watching swaps as $(cat "$PIDFILE") — log: $LOG"
+      return 0
+    fi
+    sleep 0.5
+  done
+  echo "failed to start the stream; see $LOG" >&2
+  return 1
+}
+
+stop() {
+  # First, so the watchdog cannot restart the stream between the kill below and
+  # the marker being removed.
+  rm -f "$WANTED"
+  if ! running; then
+    rm -f "$PIDFILE"
+    echo "not running (and will stay stopped; the watchdog only restarts a lane that was started)"
+    return 0
+  fi
+  local pid pgid
+  pid="$(cat "$PIDFILE")"
+  # The detached process is its own session leader, so its group covers any
+  # child it may have started.
+  pgid="$(ps -o pgid= -p "$pid" 2>/dev/null | tr -d ' ')"
+  if [ -n "$pgid" ] && [ "$pgid" = "$pid" ]; then
+    kill -TERM -- "-$pid" 2>/dev/null || true
+  else
+    kill -TERM "$pid" 2>/dev/null || true
+  fi
+  for _ in $(seq 1 20); do
+    if ! is_stream "$pid"; then
+      rm -f "$PIDFILE"
+      echo "stopped $pid"
+      return 0
+    fi
+    sleep 0.5
+  done
+  kill -9 "$pid" 2>/dev/null || true
+  rm -f "$PIDFILE"
+  echo "killed $pid after waiting 10s" >&2
+}
+
+status() {
+  if ! running; then
+    echo "not running"
+    if [ -f "$WANTED" ]; then
+      echo "  wanted: bin/watchdog restarts it within a minute if it is running"
+    else
+      echo "  not wanted: start it with 'bin/stream start'"
+    fi
+    if [ -f "$LOG" ]; then
+      tail -n 1 "$LOG" | sed 's/^/  last log: /'
+    fi
+    return 1
+  fi
+  echo "watching swaps as $(cat "$PIDFILE")"
+  if [ -f "$LOG" ]; then
+    tail -n 1 "$LOG" | sed 's/^/  last log: /'
+  fi
+}
+
+run() {
+  mkdir -p "$DIR/logs"
+  echo $$ > "$PIDFILE"
+  # shellcheck disable=SC2064  # expand the pidfile path now, not at signal time
+  trap "rm -f '$PIDFILE'" EXIT
+  exec "$DIR/bin/monitor" watch
+}
+
+case "${1:-start}" in
+  start) start ;;
+  stop) stop ;;
+  status) status ;;
+  run) run ;;
+  *) echo "usage: $0 [start|stop|status|run]" >&2; exit 2 ;;
+esac

@@ -1,3 +1,7 @@
 pyyaml>=6.0
 requests>=2.31
 python-dotenv>=1.0
+# One websocket client, for the swap fast lane (monitor watch). It opens a
+# read-only subscription to each pool's Swap events; nothing else in the
+# program needs a socket.
+websocket-client>=1.7

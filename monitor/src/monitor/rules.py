@@ -1195,3 +1195,14 @@ def evaluate(
         apr_state, *health_states, watch_state, *rate_states, *wallet_states,
         gas_state,
     ]
+
+
+def range_events_for(cfg: Config, store: Store, pos: Position) -> list[Event]:
+    """The crossing and near-edge events for a single position read.
+
+    The poll hands `_range_events` every position at once; the websocket fast
+    lane gets one fresh tick at a time and must produce exactly what the poll
+    would have produced. Both go through this, so the message, the comparison
+    against the stored state and the cooldown cannot drift apart.
+    """
+    return _range_events(cfg, store, [pos])[0]
