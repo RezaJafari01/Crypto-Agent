@@ -48,7 +48,6 @@ STREAM_LOG="$DIR/logs/stream.log"
 # Present = the lane was started and is supposed to be up. bin/stream owns this
 # file; the watchdog only reads it, so `bin/stream stop` is never undone here.
 STREAM_WANTED="$STATE_DIR/stream.wanted"
-STREAM_MAX_BACKOFF="${STREAM_MAX_BACKOFF:-1800}"  # stop retrying faster than this
 
 INTERVAL="${INTERVAL:-60}"            # seconds between checks
 STALE_MINUTES="${STALE_MINUTES:-40}"  # no poll output this long means no poll is running
@@ -167,45 +166,29 @@ poll_written_since() {
 # caught by the stream's own idle timeout, which exits and lands back in this
 # "not running" case. So there is no second, subtler health check to get wrong.
 #
-# Retries back off rather than giving up. The endpoints behind this are free and
-# shared, so an outage is normal and temporary, and a supervisor that stops after
-# three attempts would leave the lane dark all night after one bad half hour.
-# Capped at STREAM_MAX_BACKOFF, so a permanently dead endpoint costs one line per
-# half hour instead of a restart loop that fills the log.
-STREAM_FAILS=0     # consecutive starts that did not come up
+# No exponential backoff here. The stream already backs off internally when an
+# endpoint refuses it, and it keeps trying for hours without dying, so a stream
+# in this branch means the process is gone — usually a local problem (a moved
+# binary, a bad config) that waiting longer will not fix. Restart it at most once
+# per COOLDOWN and say so each time; a crash that repeats is evidence, not noise.
 LAST_STREAM_TRY=0
 check_stream() {
   [ -f "$STREAM_WANTED" ] || return 0
   if "$STREAM" status >/dev/null 2>&1; then
-    STREAM_FAILS=0
-    LAST_STREAM_TRY=0
+    LAST_STREAM_TRY=0          # running: a later crash is restarted at once
     return 0
   fi
-  local now delay i
+  local now
   now="$(date +%s)"
-  delay="$COOLDOWN"
-  for (( i = 1; i < STREAM_FAILS; i++ )); do
-    delay=$(( delay * 2 ))
-    if [ "$delay" -ge "$STREAM_MAX_BACKOFF" ]; then
-      delay="$STREAM_MAX_BACKOFF"
-      break
-    fi
-  done
-  if [ "$LAST_STREAM_TRY" -ne 0 ] && [ $(( now - LAST_STREAM_TRY )) -lt "$delay" ]; then
+  if [ "$LAST_STREAM_TRY" -ne 0 ] && [ $(( now - LAST_STREAM_TRY )) -lt "$COOLDOWN" ]; then
     return 0
   fi
   LAST_STREAM_TRY="$now"
   say "swap stream was started but is not running; starting it"
-  # The counter grows only when the start itself fails, so a lane that comes up
-  # and later crashes keeps retrying every ${COOLDOWN}s instead of being backed
-  # off as though the endpoint were down — and a start that worked is reported
-  # as "running", never as a recovered failure.
   if "$STREAM" start >/dev/null 2>&1; then
-    STREAM_FAILS=0
     say "swap stream running as $(cat "$STATE_DIR/stream.pid" 2>/dev/null || echo '?')"
   else
-    STREAM_FAILS=$(( STREAM_FAILS + 1 ))
-    say "swap stream failed to start (${STREAM_FAILS} in a row); next attempt in ${delay}s at the soonest — see $STREAM_LOG"
+    say "swap stream did not start; next attempt in ${COOLDOWN}s — see $STREAM_LOG"
   fi
   return 0
 }
