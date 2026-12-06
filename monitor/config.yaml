@@ -89,6 +89,34 @@ wallet_events:
   rpc_url: https://bsc.publicnode.com
   lookback_blocks: 2000            # largest range one request asks for; a longer gap is read in chunks
 
+# The swap fast lane. The 15-minute poll reads a tick; the pool publishes one on
+# every swap, and a single poll interval has already moved this price 10.96% and
+# 14.35% — wider than the whole 5% warning window. This opens one websocket
+# subscription to each pool's Swap event and runs the same two range rules on
+# the tick it carries, so a warning arrives in seconds instead of at the next
+# poll. It does not replace the poll: amounts, fees, prices, pool health and
+# wallet history are still read there, and the poll catches anything the socket
+# missed while it was down. Started by `bin/stream start`, never by a poll.
+#
+# It is read-only: eth_subscribe asks a node to push logs, and nothing here can
+# sign, approve or send a transaction. The endpoint is separate from the http
+# one because not every node serves subscriptions. Tried in order, and the lane
+# moves to the next one after a refusal or a socket that goes quiet.
+#
+# Neither free endpoint is dependable: dRPC delivered a live Swap in under a
+# second, then refused a subscription with "You reached Public endpoint rate
+# limit, please upgrade to paid plan" on the next attempt. Publicnode accepts
+# the subscription and never pushes a frame. A keyed URL (dRPC, Chainstack,
+# QuickNode, NodeReal) belongs first in this list.
+lp_stream:
+  enabled: true
+  urls:
+    - wss://bsc.drpc.org
+    - wss://bsc-rpc.publicnode.com
+  connect_seconds: 15
+  idle_seconds: 300              # no frame this long across all pools: treat the socket as dead
+  refresh_minutes: 30            # re-read the bands this often (an edited edge is not in a log)
+
 # Exchange spot balances. Off until a read-only key exists: no exchange request
 # is made while enabled is false. Kraken is the default because it reports the
 # key's own permissions and is reachable without a VPN from more places. OKX is

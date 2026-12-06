@@ -9,7 +9,7 @@ import sys
 from datetime import timedelta
 from pathlib import Path
 
-from . import __version__, heartbeat
+from . import __version__, heartbeat, positionstate
 from .config import MONITOR_DIR, SECRET_KEY_RE, Config, ConfigError, load_config
 from .digest import (
     collect_facts,
@@ -20,9 +20,11 @@ from .digest import (
     weekly_review,
 )
 from .fetch.balances import BalanceFetchError, fetch_balances
-from .fetch.lp import LPFetchError, Position, apply_prices, band_zone, fetch_positions
+from .fetch.lp import LPFetchError, Position, apply_prices, fetch_positions
 from .fetch.gas import SOURCE as GAS_SOURCE, GasFetchError, fetch_gas_price, gas_read
 from .fetch.gas import settings as gas_settings
+from .fetch.lp_stream import SOURCE as STREAM_SOURCE
+from .fetch.lp_stream import StreamError, watch
 from .fetch.governance import mark_seen, new_proposals
 from .fetch.poolstats import SOURCE as POOL_SOURCE
 from .fetch.poolstats import PoolStats, PoolStatsError, fetch_pool_stats
@@ -381,10 +383,7 @@ def _read_lp(
         return [], False, {}
 
     for pos in positions:
-        prev = store.latest_snapshot("in_range", source=_position_source(pos))
-        pos.was_in_range = bool(prev["value"]) if prev else None
-        prev_zone = store.latest_snapshot("edge_zone", source=_position_source(pos))
-        pos.prior_edge_zone = int(prev_zone["value"]) if prev_zone else None
+        positionstate.load_prior(store, pos)
 
     value_issues = apply_prices(positions, quotes)
     pool_stats = _read_pool_stats(store, cfg, positions)
@@ -398,19 +397,10 @@ def _read_lp(
 
     print(f"lp          {len(positions)} of {len(venues)} position(s) read from {LP_SOURCE}")
     for pos in positions:
-        source = _position_source(pos)
-        store.record_snapshot(source, "tick", pos.tick, "TICK", observed)
-        store.record_snapshot(source, "in_range", 1 if pos.in_range else 0, "BOOL", observed)
-        # Where the price sits against the band edges this read: -1 near the
-        # lower, 1 near the upper, 0 clear (or outside). The near-edge rule
-        # reads the previous value and speaks only when it changes.
-        store.record_snapshot(
-            source,
-            "edge_zone",
-            band_zone(pos.tick, pos.tick_lower, pos.tick_upper, cfg.thresholds.lp_range_warn_fraction),
-            "ZONE",
-            observed,
-        )
+        source = positionstate.source(pos)
+        # Tick, in-range and the near-edge zone are the state both this poll and
+        # the websocket fast lane decide from, so both write them the same way.
+        positionstate.record(store, cfg, pos, observed)
         store.record_snapshot(source, "amount0", pos.amount0, "TOKEN", observed)
         store.record_snapshot(source, "amount1", pos.amount1, "TOKEN", observed)
         if pos.value_usd is not None:
@@ -531,11 +521,6 @@ def _scan_wallet_events(
         f" {len(moves)} position owner change(s)"
     )
     return approvals, moves, True, "", pending
-
-
-def _position_source(pos: Position) -> str:
-    """A position's own source, naming its pool so the pool's facts are a lookup away."""
-    return f"lp:{pos.pool.lower()}:{pos.token_id}"
 
 
 def _source_parts(source: str) -> tuple[str, int] | None:
@@ -714,6 +699,24 @@ def cmd_status(cfg: Config) -> int:
             print("last alert         none stored")
         for row in recent:
             print(f"  {row['time']}  {row['rule']}  [{row['severity']}]  {row['delivery'] or 'pending'}")
+
+        print()
+        print("fast lane (websocket swap feed)")
+        if not cfg.lp_stream.enabled:
+            print("  disabled in config.yaml")
+        else:
+            connected = store.latest_snapshot("connected_at", source=STREAM_SOURCE)
+            last = store.latest_snapshot("last_swap", source=STREAM_SOURCE)
+            if connected is None:
+                print("  not started — `bin/stream start` follows swaps between polls")
+            elif last is None:
+                print(f"  connected {connected['time']}, no swap seen yet")
+            else:
+                age = (parse_iso(utc_now()) - parse_iso(last["time"])).total_seconds()
+                print(
+                    f"  connected {connected['time']} · last swap {age:,.0f}s ago"
+                    f" (tick {int(last['value'])})"
+                )
 
         print()
         print(f"schedule      every {cfg.schedule.poll_minutes} min · digest "
@@ -993,6 +996,25 @@ def cmd_digest(cfg: Config, force_governance: bool = False) -> int:
         return 0
 
 
+# --------------------------------------------------------------- watch
+def cmd_watch(cfg: Config, seconds: float | None = None) -> int:
+    """Follow the pools' Swap events and alert on them as they happen.
+
+    This is the fast lane beside the poll, not a replacement for it: the poll
+    is still what reads amounts, fees, prices and pool health. Anything this
+    lane misses while its socket is down is caught by the next poll, and by the
+    poll's own range rules if the position is still misbehaving.
+    """
+    with _open(cfg) as store:
+        try:
+            return watch(cfg, store, seconds=seconds)
+        except StreamError as exc:
+            return _fail(str(exc))
+        except KeyboardInterrupt:
+            print("stream      stopped")
+            return 0
+
+
 # ------------------------------------------------------------- backfill
 def cmd_backfill(cfg: Config, days: int) -> int:
     """Load rate history so the averages and trends work on the first run."""
@@ -1162,6 +1184,16 @@ def main(argv: list[str] | None = None) -> int:
     backfill_parser.add_argument(
         "--days", type=int, default=90, help="days of history to load (default 90)"
     )
+    watch_parser = sub.add_parser(
+        "watch", help="follow each pool's swap events and alert within seconds"
+    )
+    watch_parser.add_argument(
+        "--for",
+        dest="seconds",
+        type=float,
+        default=None,
+        help="stop after this many seconds instead of running until killed",
+    )
     sub.add_parser("test-alert", help="send one fake critical alert to the chat")
     sub.add_parser("check-keys", help="confirm the program is read-only")
     args = parser.parse_args(argv)
@@ -1192,6 +1224,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_status(cfg)
     if args.command == "digest":
         return cmd_digest(cfg, force_governance=args.governance)
+    if args.command == "watch":
+        return cmd_watch(cfg, seconds=args.seconds)
     if args.command == "backfill":
         return cmd_backfill(cfg, args.days)
     if args.command == "test-alert":

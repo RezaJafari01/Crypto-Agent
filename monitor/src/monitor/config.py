@@ -29,6 +29,13 @@ class ConfigError(Exception):
     pass
 
 
+# Endpoints that answer eth_subscribe, tried in order. No free BSC endpoint is
+# dependable for this: dRPC serves subscriptions but rate-limits a burst
+# ("upgrade to paid plan"), and publicnode accepts the subscription and then
+# pushes nothing. A keyed URL from either belongs first in the list.
+DEFAULT_STREAM_URLS = ("wss://bsc.drpc.org", "wss://bsc-rpc.publicnode.com")
+
+
 @dataclass
 class Wallet:
     chain: str
@@ -102,6 +109,22 @@ class WalletEvents:
 
 
 @dataclass
+class LpStream:
+    """The websocket fast lane: each pool's own Swap events, between polls.
+
+    Off until `monitor watch` (or bin/stream) is started, so nothing connects
+    on a poll. `refresh_minutes` is how often the bands are re-read from the
+    chain, because an edge edited in the PancakeSwap app is not in a log.
+    """
+
+    enabled: bool = True
+    urls: list[str] = field(default_factory=lambda: list(DEFAULT_STREAM_URLS))
+    connect_seconds: float = 15.0
+    idle_seconds: float = 300.0
+    refresh_minutes: float = 30.0
+
+
+@dataclass
 class ExchangeSettings:
     """An exchange spot account to read, disabled until a read-only key exists.
 
@@ -152,6 +175,7 @@ class Config:
     governance_url: str = "https://hub.snapshot.org/graphql"
     gas: dict[str, Any] = field(default_factory=dict)
     wallet_events: WalletEvents = field(default_factory=WalletEvents)
+    lp_stream: LpStream = field(default_factory=LpStream)
     exchange: ExchangeSettings = field(default_factory=ExchangeSettings)
     digest: DigestSettings = field(default_factory=DigestSettings)
     tbill_url: str = "https://fred.stlouisfed.org/graph/fredgraph.csv?id=DTB3"
@@ -422,6 +446,46 @@ def load_config(path: str | os.PathLike | None = None) -> Config:
         retries=max(0, int(events_raw.get("retries", WalletEvents.retries))),
     )
 
+    # The swap fast lane ------------------------------------------------
+    # A websocket subscription to each pool's own Swap events. Its endpoint is
+    # separate from the http one because not every http endpoint serves
+    # eth_subscribe, and the one that does is named here rather than guessed.
+    stream_raw = raw.get("lp_stream") or {}
+    if not isinstance(stream_raw, dict):
+        raise ConfigError("lp_stream must be a mapping")
+    # One URL or a list of them: the lane moves to the next after a refusal or
+    # a socket that has gone quiet, because none of the public ones is reliable.
+    stream_urls = stream_raw.get("urls", stream_raw.get("url"))
+    if isinstance(stream_urls, str):
+        stream_urls = [stream_urls]
+    if stream_urls is None:
+        stream_urls = list(DEFAULT_STREAM_URLS)
+    if not isinstance(stream_urls, list) or not stream_urls:
+        raise ConfigError("lp_stream.url must be a ws(s) URL, or a list of them")
+    cleaned_urls: list[str] = []
+    for entry in stream_urls:
+        candidate = str(entry).strip()
+        if not re.match(r"^wss?://", candidate):
+            raise ConfigError(f"lp_stream.url: '{candidate}' is not a ws:// or wss:// URL")
+        cleaned_urls.append(candidate)
+    stream_idle = float(stream_raw.get("idle_seconds") or LpStream.idle_seconds)
+    if stream_idle <= 0:
+        raise ConfigError("lp_stream.idle_seconds must be positive")
+    stream_refresh = float(
+        stream_raw.get("refresh_minutes") or LpStream.refresh_minutes
+    )
+    if stream_refresh <= 0:
+        raise ConfigError("lp_stream.refresh_minutes must be positive")
+    lp_stream = LpStream(
+        enabled=bool(stream_raw.get("enabled", True)),
+        urls=cleaned_urls,
+        connect_seconds=float(
+            stream_raw.get("connect_seconds") or LpStream.connect_seconds
+        ),
+        idle_seconds=stream_idle,
+        refresh_minutes=stream_refresh,
+    )
+
     # Exchange ------------------------------------------------------------
     # Off by default: without a read-only key there is nothing to read, and an
     # enabled-but-misconfigured exchange must fail loudly rather than vanish.
@@ -510,6 +574,7 @@ def load_config(path: str | os.PathLike | None = None) -> Config:
         governance_url=str(gov_raw.get("url") or Config.governance_url),
         gas=dict(gas),
         wallet_events=wallet_events,
+        lp_stream=lp_stream,
         exchange=exchange,
         digest=digest,
         tbill_url=str(yield_raw.get("tbill_url") or Config.tbill_url),
