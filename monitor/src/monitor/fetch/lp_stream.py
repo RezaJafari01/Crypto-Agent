@@ -35,10 +35,10 @@ from websocket import WebSocketTimeoutException
 
 from ..config import DEFAULT_STREAM_URLS, Config
 from ..notify import Notifier
-from ..positionstate import load_prior, record
+from ..positionstate import load_prior, record, zone
 from ..rules import Event, range_events_for
 from ..store import Store, utc_now
-from .lp import LPFetchError, Position, band_zone, fetch_positions
+from .lp import LPFetchError, Position, fetch_positions
 
 SOURCE = "lp_stream"
 # Swap(address,address,int256,int256,uint160,uint128,int24,uint128,uint128)
@@ -52,29 +52,21 @@ USER_AGENT = "crypto-monitor/0.2 (read-only)"
 # means the socket is treated as dead and re-opened.
 SUBSCRIBE_SECONDS = 20.0
 MAX_BACKOFF = 60.0
-# One status row per minute is enough to tell a live lane from a stalled one.
-NOTE_EVERY = 60.0
-
-# The only methods this module is allowed to send. eth_subscribe is a read: it
-# asks for logs to be pushed, and it cannot move or approve anything.
-STREAM_METHODS = frozenset({"eth_subscribe", "eth_unsubscribe"})
 
 
 class StreamError(Exception):
     """A stream that cannot run as configured. Callers report it, never guess."""
 
 
-def swap_tick(log: dict, pools: set[str]) -> int | None:
+def swap_tick(log: dict) -> int | None:
     """The tick a Swap log reports, or None for anything else the pool emits.
 
     None is the normal answer for a pool's other events (Mint, Burn, Collect,
-    a flash loan) and for another contract's logs; only a Swap from a pool the
-    positions sit in carries a tick this module can use.
+    a flash loan), and for a malformed log. Whether the pool is one we hold is
+    `apply_swap`'s question, not this one: decoding and addressing are two
+    decisions and this function makes only the first.
     """
     if not isinstance(log, dict):
-        return None
-    address = str(log.get("address") or "").lower()
-    if address not in pools:
         return None
     topics = log.get("topics") or []
     if not topics or str(topics[0]).lower() != SWAP_TOPIC:
@@ -115,43 +107,48 @@ def apply_swap(
     comes back to the notifier, which is what lets the whole decision be tested
     without a node.
     """
+    pool = str(log.get("address") or "").lower()
     pool_positions = by_pool(positions)
-    tick = swap_tick(log, set(pool_positions))
+    if pool not in pool_positions:
+        return [], None
+    tick = swap_tick(log)
     if tick is None:
         return [], None
 
-    pool = str(log.get("address") or "").lower()
     when = observed_at or utc_now()
     events: list[Event] = []
     for pos in pool_positions[pool]:
         fresh = replace(pos, tick=tick, observed_at=when)
         found = range_events_for(cfg, store, fresh)
         events.extend(found)
-        zone = band_zone(
-            fresh.tick,
-            fresh.tick_lower,
-            fresh.tick_upper,
-            cfg.thresholds.lp_range_warn_fraction,
-        )
+        here = zone(cfg, fresh)
         # Store only a change. A row per swap would bury the poll's own history
         # for nothing, and the poll's next read compares against these rows: a
         # crossing recorded here is not announced a second time there.
-        if found or fresh.was_in_range != fresh.in_range or fresh.prior_edge_zone != zone:
+        if found or fresh.was_in_range != fresh.in_range or fresh.prior_edge_zone != here:
             record(store, cfg, fresh, when)
             pos.was_in_range = fresh.in_range
-            pos.prior_edge_zone = zone
+            pos.prior_edge_zone = here
     return events, tick
 
 
-def _send(ws, method: str, params: list) -> None:
-    if method not in STREAM_METHODS:
-        raise StreamError(f"refusing a non-read rpc method: {method}")
-    ws.send(json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}))
-
-
 def _subscribe(ws, pools: list[str]) -> None:
-    """Ask for the pools' Swap logs, and refuse to run on a refused subscription."""
-    _send(ws, "eth_subscribe", ["logs", {"address": pools, "topics": [SWAP_TOPIC]}])
+    """Ask for the pools' Swap logs, and refuse to run on a refused subscription.
+
+    eth_subscribe is the only thing this module ever sends, and it is a read: it
+    asks a node to push logs. Nothing here signs, approves or sends a
+    transaction, and no key is read.
+    """
+    ws.send(
+        json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "eth_subscribe",
+                "params": ["logs", {"address": pools, "topics": [SWAP_TOPIC]}],
+            }
+        )
+    )
     deadline = time.monotonic() + SUBSCRIBE_SECONDS
     while time.monotonic() < deadline:
         ws.settimeout(5.0)
@@ -203,19 +200,22 @@ def _consume(
     deadline: float | None,
     idle_seconds: float,
     refresh_at: float,
+    clock=time.monotonic,
 ) -> bool:
     """Read frames until the socket fails, the deadline passes, or the bands are due.
 
     Returns True when the positions should be re-read (a band edited in the
     PancakeSwap app is not in any log), False when the deadline ended the run.
+
+    `clock` is injectable so the two quiet-socket outcomes can be tested without
+    waiting minutes for one of them.
     """
-    noted = 0.0
-    last_frame = time.monotonic()
+    last_frame = clock()
     while True:
-        if time.monotonic() >= refresh_at:
+        if clock() >= refresh_at:
             return True
         if deadline is not None:
-            remaining = deadline - time.monotonic()
+            remaining = deadline - clock()
             if remaining <= 0:
                 return False
             ws.settimeout(min(idle_seconds, remaining))
@@ -225,18 +225,22 @@ def _consume(
         try:
             raw = ws.recv()
         except WebSocketTimeoutException:
-            # Every pool is subscribed at once, and one of them (ETH/USDT) trades
-            # a few times a minute, so a silence this long means the node has
-            # stopped pushing — publicnode accepts a subscription and then goes
-            # quiet, which otherwise looks exactly like a calm market. A short
-            # `watch --for` window running out is not that: it is the window.
-            if deadline is not None:
+            # One rule for both callers: every pool is subscribed at once and
+            # one of them trades a few times a minute, so a socket quiet for the
+            # whole idle window is dead — publicnode accepts a subscription and
+            # then pushes nothing, which otherwise looks exactly like a calm
+            # market. A `--for` window shorter than that window is the window
+            # ending, not a dead socket; testing for the deadline first instead
+            # cut a long window short at the idle timeout and called it success.
+            silent = clock() - last_frame
+            if silent >= idle_seconds:
+                raise StreamError(
+                    f"no frame in {silent:.0f}s; treating the socket as dead"
+                ) from None
+            if deadline is not None and clock() >= deadline:
                 return False
-            silent = time.monotonic() - last_frame
-            raise StreamError(
-                f"no frame in {silent:.0f}s; treating the socket as dead"
-            ) from None
-        last_frame = time.monotonic()
+            continue
+        last_frame = clock()
         if not raw:
             raise StreamError("the node closed the subscription")
 
@@ -249,10 +253,11 @@ def _consume(
             continue                      # a reply, a notice, a ping echo
 
         events, tick = apply_swap(cfg, store, positions, params["result"])
-        now = time.monotonic()
-        if tick is not None and now - noted > NOTE_EVERY:
+        # One row, replaced in place: cheap enough to write on every swap, and
+        # `monitor status` then shows how long ago the last swap really was
+        # instead of rounding it to a minute.
+        if tick is not None:
             store.replace_snapshot(SOURCE, "last_swap", tick, "TICK", utc_now())
-            noted = now
         for event, delivery, note in notifier.deliver(events):
             suffix = f" ({note})" if note else ""
             out(f"  [{event.severity}] {event.rule}: {delivery}{suffix}")

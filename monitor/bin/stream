@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
-# Usage: monitor/bin/stream [start|stop|status|run]   (default: start)
+# Usage: monitor/bin/stream [start|stop|status]   (default: start)
+#
+# For the foreground version (what a service would run), use `bin/monitor watch`
+# directly: that is all `start` launches.
 #
 # Keeps the websocket fast lane running: each pool's own Swap events, evaluated
 # the moment they are published instead of at the next 15-minute poll.
@@ -28,8 +31,6 @@ LOG="$DIR/logs/stream.log"
 PIDFILE="$HOME/.local/share/crypto-monitor/stream.pid"
 # Read by bin/watchdog: present means this lane is supposed to be running.
 WANTED="${PIDFILE%/*}/stream.wanted"
-MAX_LOG_BYTES="${MAX_LOG_BYTES:-4194304}"   # rotate past 4 MiB, keeping one older file
-KEEP_ROTATED=2
 
 # A recorded pid proves nothing on its own: after a restore it can belong to an
 # unrelated process, and a stopped one lingers as a zombie here (pid 1 is not
@@ -50,23 +51,9 @@ running() {
   [ -n "$pid" ] && is_stream "$pid"
 }
 
-# The schedule's rotator handles poll.log and supercronic.log under the poll
-# lock; this log is written by a process that holds no lock, so it is rotated
-# here instead, at the one moment nobody is writing to it.
-rotate_log() {
-  local size stamp
-  [ -f "$LOG" ] || return 0
-  size="$(stat -c %s "$LOG" 2>/dev/null || echo 0)"
-  [ "$size" -ge "$MAX_LOG_BYTES" ] || return 0
-  stamp="$(date -u +%Y%m%dT%H%M%S)"
-  mv -f "$LOG" "$LOG.$stamp"
-  # Keep the newest few; a stream that has run for months should not fill the disk.
-  ls -1t "$LOG".* 2>/dev/null | tail -n +$(( KEEP_ROTATED + 1 )) | while read -r old; do
-    rm -f "$old"
-  done
-  echo "rotated the stream log to $LOG.$stamp"
-}
-
+# No log rotation here, unlike poll.log: this log gets one line per subscribe
+# (every 30 minutes) plus one per alert or failure, so a year of it is still
+# kilobytes. Rotation that can never trigger is machinery nobody needs.
 start() {
   # Written before the launch, and kept even when the launch fails: "wanted" is
   # a statement about intent, and a stream that will not start is exactly the
@@ -78,7 +65,11 @@ start() {
     return 0
   fi
   rm -f "$PIDFILE"
-  rotate_log >> "$LOG" 2>&1 || true
+  # Python block-buffers stdout when it is a file, so a lane that had been up for
+  # hours would leave this log empty until 8 KiB piled up — and `status` reads the
+  # last line of it. The poll does not need this (each run is its own short-lived
+  # process that flushes on exit); a daemon does.
+  export PYTHONUNBUFFERED=1
   # Detached from this shell, output to the log: the stream outlives the command
   # that started it, and nobody is watching a terminal.
   setsid nohup "$DIR/bin/monitor" watch >> "$LOG" 2>&1 < /dev/null &
@@ -145,18 +136,9 @@ status() {
   fi
 }
 
-run() {
-  mkdir -p "$DIR/logs"
-  echo $$ > "$PIDFILE"
-  # shellcheck disable=SC2064  # expand the pidfile path now, not at signal time
-  trap "rm -f '$PIDFILE'" EXIT
-  exec "$DIR/bin/monitor" watch
-}
-
 case "${1:-start}" in
   start) start ;;
   stop) stop ;;
   status) status ;;
-  run) run ;;
-  *) echo "usage: $0 [start|stop|status|run]" >&2; exit 2 ;;
+  *) echo "usage: $0 [start|stop|status]" >&2; exit 2 ;;
 esac

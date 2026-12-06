@@ -19,6 +19,18 @@ def source(pos: Position) -> str:
     return f"lp:{pos.pool.lower()}:{pos.token_id}"
 
 
+def zone(cfg: Config, pos: Position) -> int:
+    """Where this read sits against the band edges: -1 lower, 1 upper, 0 clear.
+
+    The fast lane compares a fresh zone with the stored one to decide whether to
+    speak, and `record` writes the zone it stored. One definition, because two
+    callers computing it separately is how a warning gets repeated.
+    """
+    return band_zone(
+        pos.tick, pos.tick_lower, pos.tick_upper, cfg.thresholds.lp_range_warn_fraction
+    )
+
+
 def load_prior(store: Store, pos: Position) -> None:
     """Fill `was_in_range` and `prior_edge_zone` from what was stored last.
 
@@ -34,25 +46,13 @@ def load_prior(store: Store, pos: Position) -> None:
 def record(store: Store, cfg: Config, pos: Position, observed_at: str) -> None:
     """Write the three rows the range rules read back on their next run.
 
-    `edge_zone` is where the price sits against the band edges: -1 near the
-    lower one, 1 near the upper, 0 clear or outside. It is stored alongside
-    the tick and the in-range bit because the near-edge warning is decided by
-    comparing it with the previous read, not by the tick on its own.
+    `edge_zone` is stored alongside the tick and the in-range bit because the
+    near-edge warning is decided by comparing it with the previous read, not by
+    the tick on its own.
     """
     row_source = source(pos)
     store.record_snapshot(row_source, "tick", pos.tick, "TICK", observed_at)
     store.record_snapshot(
         row_source, "in_range", 1 if pos.in_range else 0, "BOOL", observed_at
     )
-    store.record_snapshot(
-        row_source,
-        "edge_zone",
-        band_zone(
-            pos.tick,
-            pos.tick_lower,
-            pos.tick_upper,
-            cfg.thresholds.lp_range_warn_fraction,
-        ),
-        "ZONE",
-        observed_at,
-    )
+    store.record_snapshot(row_source, "edge_zone", zone(cfg, pos), "ZONE", observed_at)
