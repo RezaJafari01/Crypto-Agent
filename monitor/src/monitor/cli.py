@@ -345,7 +345,11 @@ def cmd_once(cfg: Config) -> int:
         if problem:
             print(f"heartbeat   not sent ({problem})")
         elif gaps and heartbeat.heartbeat_url():
-            print(f"heartbeat   sent /fail ({', '.join(gaps)} unavailable this run)")
+            # "incomplete", not "unavailable": a backlog behind the per-poll
+            # cap is a gap the scan has not closed yet, and the source was
+            # read fine. Saying "unavailable" there is the same kind of
+            # overclaim the /fail ping exists to prevent.
+            print(f"heartbeat   sent /fail (incomplete: {', '.join(gaps)})")
         return 0
 
 
