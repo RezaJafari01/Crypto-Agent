@@ -166,7 +166,7 @@ def test_a_dead_price_feed_pings_the_failure_url(monkeypatch, capsys, cfg):
 
     assert cli.cmd_once(cfg) == 0
     assert pings == [PING_URL + "/fail"]
-    assert "heartbeat   sent /fail (prices unavailable this run)" in capsys.readouterr().out
+    assert "heartbeat   sent /fail (incomplete: prices)" in capsys.readouterr().out
 
 
 def test_a_missing_quote_counts_as_an_unread_price(monkeypatch, capsys, cfg):
@@ -178,7 +178,7 @@ def test_a_missing_quote_counts_as_an_unread_price(monkeypatch, capsys, cfg):
     assert pings == [PING_URL + "/fail"]
     out = capsys.readouterr().out
     assert "no price returned for: ASTER" in out
-    assert "heartbeat   sent /fail (prices unavailable this run)" in out
+    assert "heartbeat   sent /fail (incomplete: prices)" in out
 
 
 def test_an_unreadable_wallet_pings_the_failure_url(monkeypatch, capsys, cfg):
@@ -188,7 +188,7 @@ def test_an_unreadable_wallet_pings_the_failure_url(monkeypatch, capsys, cfg):
 
     assert cli.cmd_once(cfg) == 0
     assert pings == [PING_URL + "/fail"]
-    assert "heartbeat   sent /fail (balances unavailable this run)" in capsys.readouterr().out
+    assert "heartbeat   sent /fail (incomplete: balances)" in capsys.readouterr().out
 
 
 def test_an_unreadable_lp_pings_the_failure_url(monkeypatch, capsys, cfg):
@@ -198,7 +198,7 @@ def test_an_unreadable_lp_pings_the_failure_url(monkeypatch, capsys, cfg):
 
     assert cli.cmd_once(cfg) == 0
     assert pings == [PING_URL + "/fail"]
-    assert "heartbeat   sent /fail (lp unavailable this run)" in capsys.readouterr().out
+    assert "heartbeat   sent /fail (incomplete: lp)" in capsys.readouterr().out
 
 
 def test_unread_pool_figures_alone_are_enough_to_report_failure(
@@ -222,7 +222,7 @@ def test_unread_pool_figures_alone_are_enough_to_report_failure(
     assert pings == [PING_URL + "/fail"]
     out = capsys.readouterr().out
     # Only the pool figures are missing, so only they are named.
-    assert "heartbeat   sent /fail (pool stats unavailable this run)" in out
+    assert "heartbeat   sent /fail (incomplete: pool stats)" in out
 
 
 def test_no_url_means_no_failure_ping_even_when_a_read_failed(monkeypatch, capsys, cfg):
