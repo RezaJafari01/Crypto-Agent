@@ -10,6 +10,7 @@ import pytest
 import requests
 
 import monitor.notify as notify_mod
+from monitor import cli
 from monitor.notify import Notifier, NotifyError
 
 PROXY = "http://127.0.0.1:2080"
@@ -83,3 +84,16 @@ def test_dead_proxy_error_does_not_leak_the_token(cfg, store, monkeypatch):
     assert token not in message
     assert "<redacted>" in message
     assert "ProxyError" in message
+
+
+def test_status_names_the_proxy_without_its_credentials(cfg, capsys, monkeypatch):
+    monkeypatch.setenv("TELEGRAM_PROXY", "http://bob:hunter2@127.0.0.1:2080")
+    assert cli.cmd_status(cfg) == 0
+    out = capsys.readouterr().out
+    assert "TELEGRAM_PROXY http://127.0.0.1:2080 (credentials set, not shown)" in out
+    assert "hunter2" not in out
+    assert "bob" not in out
+
+    monkeypatch.delenv("TELEGRAM_PROXY")
+    assert cli.cmd_status(cfg) == 0
+    assert "TELEGRAM_PROXY not set" in capsys.readouterr().out
