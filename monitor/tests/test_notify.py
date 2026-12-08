@@ -98,6 +98,48 @@ def test_dead_proxy_error_does_not_leak_the_token(cfg, store, monkeypatch):
     assert "ProxyError" in message
 
 
+def test_a_socks_proxy_is_refused_with_the_setting_named(cfg, store, monkeypatch):
+    """requests' own error for this names neither TELEGRAM_PROXY nor the fix."""
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:abc")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "42")
+    monkeypatch.setenv("TELEGRAM_PROXY", "socks5://127.0.0.1:1080")
+    calls = capture(monkeypatch)
+
+    with pytest.raises(NotifyError) as refused:
+        Notifier(cfg, store).send_text("hello")
+
+    assert "TELEGRAM_PROXY" in str(refused.value)
+    assert "http://127.0.0.1:2080" in str(refused.value)
+    assert calls == []
+
+
+def test_check_keys_fails_on_a_socks_proxy_instead_of_confirming(cfg, monkeypatch, capsys):
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:abc")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "42")
+    monkeypatch.setenv("TELEGRAM_PROXY", "socks5://127.0.0.1:1080")
+    # The command reads this file to scan it for credentials.
+    cfg.path.write_text("base_currency: USD\n", encoding="utf-8")
+
+    assert cli.cmd_check_keys(cfg) == 1
+
+    out = capsys.readouterr().out
+    assert "FAIL  proxy" in out
+    assert "read-only check FAILED: proxy" in out
+    assert "read-only confirmed" not in out
+
+
+def test_the_poll_retry_reports_a_socks_proxy_instead_of_sending(cfg, store, monkeypatch):
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:abc")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "42")
+    monkeypatch.setenv("TELEGRAM_PROXY", "socks5://127.0.0.1:1080")
+    alert_id = store.record_alert("peg_depeg", "critical", "USDT slipped", "fp:1")
+    store.set_delivery(alert_id, False, "failed")
+    calls = capture(monkeypatch)
+
+    assert cli._retry_failed(Notifier(cfg, store), store, cfg) == 0
+    assert calls == []
+
+
 def test_a_failed_send_is_retried_on_the_next_poll(cfg, store, monkeypatch):
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:abc")
     monkeypatch.setenv("TELEGRAM_CHAT_ID", "42")

@@ -11,6 +11,7 @@ from __future__ import annotations
 import html
 import os
 from datetime import datetime, time, timedelta
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import requests
@@ -24,6 +25,24 @@ TELEGRAM_API = "https://api.telegram.org"
 
 class NotifyError(Exception):
     pass
+
+
+def proxy_problem(proxy: str) -> str | None:
+    """Why this TELEGRAM_PROXY value cannot work here, or None when it can.
+
+    requests reads a socks:// value only with the PySocks package, and its own
+    error for a missing one names neither the setting nor the fix. The value is
+    refused here, before the request, so both the send path and check-keys say
+    what to change.
+    """
+    scheme = urlsplit(proxy or "").scheme.lower()
+    if not scheme.startswith("socks"):
+        return None
+    return (
+        f"TELEGRAM_PROXY must be an http proxy, not {scheme}: a socks proxy"
+        " needs the PySocks package, which is not installed. Set TELEGRAM_PROXY"
+        " to something like http://127.0.0.1:2080"
+    )
 
 
 class Notifier:
@@ -50,6 +69,9 @@ class Notifier:
     def _call(self, method: str, payload: dict) -> dict:
         if not self.token:
             raise NotifyError("TELEGRAM_BOT_TOKEN is not set in monitor/.env")
+        problem = proxy_problem(self.proxy)
+        if problem:
+            raise NotifyError(problem)
         try:
             resp = requests.post(
                 f"{TELEGRAM_API}/bot{self.token}/{method}",

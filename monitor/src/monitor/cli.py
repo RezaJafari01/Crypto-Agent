@@ -44,7 +44,7 @@ from .fetch.yields import (
     stored_reads,
     stored_tbill,
 )
-from .notify import Notifier, NotifyError
+from .notify import Notifier, NotifyError, proxy_problem
 from .rules import (
     RULE_BALANCE,
     RULE_DEPEG,
@@ -1133,7 +1133,14 @@ def cmd_check_keys(cfg: Config) -> int:
     # Informational: set here does not prove the proxy works. The telegram line
     # below is the one that tries it, because getMe goes through the same proxy.
     state = _proxy_state()
-    line("proxy", None, f"TELEGRAM_PROXY {state}")
+    problem = proxy_problem(_env("TELEGRAM_PROXY") or "")
+    # A FAIL, not a warn: an unusable value makes every telegram send impossible,
+    # which a key check must not pass over as if the setup were sound.
+    line(
+        "proxy",
+        False if problem else None,
+        f"TELEGRAM_PROXY {state}" + (f" — {problem}" if problem else ""),
+    )
 
     # The exchange key is verified from the exchange's own answer, never from
     # the account's canTrade/canWithdraw flags: those describe the account, not
@@ -1204,7 +1211,9 @@ def cmd_check_keys(cfg: Config) -> int:
         if notifier.proxy
         else "with no TELEGRAM_PROXY set"
     )
-    if token:
+    if problem:
+        line("telegram", None, "not attempted: the proxy line above is a FAIL")
+    elif token:
         try:
             me = notifier.get_me()
             line("telegram", True, f"@{me['result'].get('username')} reachable {route}")
