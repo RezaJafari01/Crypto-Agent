@@ -9,6 +9,7 @@ Alerts that do not go out are stored with the reason instead of vanishing.
 from __future__ import annotations
 
 import html
+import importlib.util
 import os
 from datetime import datetime, time, timedelta
 from urllib.parse import urlsplit
@@ -27,21 +28,26 @@ class NotifyError(Exception):
     pass
 
 
+def _socks_support() -> bool:
+    """Whether requests can read a socks:// proxy here, which needs PySocks."""
+    return importlib.util.find_spec("socks") is not None
+
+
 def proxy_problem(proxy: str) -> str | None:
     """Why this TELEGRAM_PROXY value cannot work here, or None when it can.
 
     requests reads a socks:// value only with the PySocks package, and its own
-    error for a missing one names neither the setting nor the fix. The value is
-    refused here, before the request, so both the send path and check-keys say
-    what to change.
+    error for a missing one names neither the setting nor the fix. Without it
+    the value is refused here, before the request, so both the send path and
+    check-keys say what to change. With it a socks value is left to requests.
     """
     scheme = urlsplit(proxy or "").scheme.lower()
-    if not scheme.startswith("socks"):
+    if not scheme.startswith("socks") or _socks_support():
         return None
     return (
-        f"TELEGRAM_PROXY must be an http proxy, not {scheme}: a socks proxy"
-        " needs the PySocks package, which is not installed. Set TELEGRAM_PROXY"
-        " to something like http://127.0.0.1:2080"
+        f"TELEGRAM_PROXY is {scheme}, and a socks proxy needs the PySocks"
+        " package, which is not installed. Set TELEGRAM_PROXY to an http proxy"
+        " such as http://127.0.0.1:2080, or install PySocks"
     )
 
 

@@ -98,8 +98,9 @@ def test_dead_proxy_error_does_not_leak_the_token(cfg, store, monkeypatch):
     assert "ProxyError" in message
 
 
-def test_a_socks_proxy_is_refused_with_the_setting_named(cfg, store, monkeypatch):
+def test_a_socks_proxy_is_refused_when_pysocks_is_missing(cfg, store, monkeypatch):
     """requests' own error for this names neither TELEGRAM_PROXY nor the fix."""
+    monkeypatch.setattr(notify_mod, "_socks_support", lambda: False)
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:abc")
     monkeypatch.setenv("TELEGRAM_CHAT_ID", "42")
     monkeypatch.setenv("TELEGRAM_PROXY", "socks5://127.0.0.1:1080")
@@ -113,7 +114,21 @@ def test_a_socks_proxy_is_refused_with_the_setting_named(cfg, store, monkeypatch
     assert calls == []
 
 
+def test_a_socks_proxy_is_used_when_pysocks_is_installed(cfg, store, monkeypatch):
+    """The refusal is about the missing package, not about socks as such."""
+    monkeypatch.setattr(notify_mod, "_socks_support", lambda: True)
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:abc")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "42")
+    monkeypatch.setenv("TELEGRAM_PROXY", "socks5://127.0.0.1:1080")
+    calls = capture(monkeypatch)
+
+    Notifier(cfg, store).send_text("hello")
+
+    assert calls[0]["proxies"]["https"] == "socks5://127.0.0.1:1080"
+
+
 def test_check_keys_fails_on_a_socks_proxy_instead_of_confirming(cfg, monkeypatch, capsys):
+    monkeypatch.setattr(notify_mod, "_socks_support", lambda: False)
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:abc")
     monkeypatch.setenv("TELEGRAM_CHAT_ID", "42")
     monkeypatch.setenv("TELEGRAM_PROXY", "socks5://127.0.0.1:1080")
@@ -129,6 +144,7 @@ def test_check_keys_fails_on_a_socks_proxy_instead_of_confirming(cfg, monkeypatc
 
 
 def test_the_poll_retry_reports_a_socks_proxy_instead_of_sending(cfg, store, monkeypatch):
+    monkeypatch.setattr(notify_mod, "_socks_support", lambda: False)
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:abc")
     monkeypatch.setenv("TELEGRAM_CHAT_ID", "42")
     monkeypatch.setenv("TELEGRAM_PROXY", "socks5://127.0.0.1:1080")
