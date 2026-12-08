@@ -108,10 +108,12 @@ def test_a_failed_send_is_retried_on_the_next_poll(cfg, store, monkeypatch):
     sent = cli._retry_failed(Notifier(cfg, store), store, cfg)
 
     assert sent == 1
-    assert calls[0]["json"]["text"] == "USDT slipped"
     row = store.conn.execute(
-        "SELECT delivered, delivery FROM alerts WHERE id=?", (alert_id,)
+        "SELECT time, delivered, delivery FROM alerts WHERE id=?", (alert_id,)
     ).fetchone()
+    assert calls[0]["json"]["text"] == (
+        f"Late alert — first fired {row['time']}\nUSDT slipped"
+    )
     assert (row["delivered"], row["delivery"]) == (1, "ok")
 
 

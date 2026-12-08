@@ -99,13 +99,29 @@ def test_retries_stop_at_five_and_start_with_the_oldest(cfg_with_rates):
     assert [row["rule"] for row in rows] == ["r0", "r1", "r2", "r3", "r4"]
 
 
+def test_only_a_retried_block_says_when_the_alert_first_fired():
+    """A held alert is new to the reader; a resent one is late and says so."""
+    rows = [
+        {"id": 7, "severity": "digest", "rule": "gas_cost_share",
+         "time": "2026-12-08T09:05:00Z", "message": "gas cost rose"},
+        {"id": 8, "severity": "digest", "rule": "watchlist_level",
+         "time": "2026-12-08T09:30:00Z", "message": "level crossed"},
+    ]
+
+    text = compose(rows, "Summary here.", retried={7})
+
+    assert "gas_cost_share — first fired 2026-12-08T09:05:00Z" in text
+    assert "watchlist_level — 2026-12-08T09:30:00Z" in text
+    assert "watchlist_level — first fired" not in text
+
+
 def test_the_heading_says_when_an_alert_is_a_retry(cfg_with_rates):
     rows = [
-        {"severity": "digest", "rule": "watchlist_level",
+        {"id": 1, "severity": "digest", "rule": "watchlist_level",
          "time": "2026-12-03T10:00:00Z", "message": "m"}
     ]
     assert "retried" not in compose(rows, "Summary here.")
-    assert "1 retried after a failed send" in compose(rows, "Summary here.", retried=1)
+    assert "1 retried after a failed send" in compose(rows, "Summary here.", retried={1})
 
 
 def test_the_digest_resends_a_failed_alert_and_marks_it_delivered(
@@ -133,6 +149,7 @@ def test_the_digest_resends_a_failed_alert_and_marks_it_delivered(
     assert len(sent) == 1
     assert "gas_cost_share" in sent[0]
     assert "1 retried after a failed send" in sent[0]
+    assert "gas_cost_share — first fired " in sent[0]
     with Store(cfg_with_rates.db_path) as store:
         row = store.conn.execute(
             "SELECT * FROM alerts WHERE id=?", (alert_id,)
@@ -501,8 +518,8 @@ def test_an_unreachable_model_falls_back_to_the_template(cfg_with_rates, seeded,
 
 def test_compose_keeps_the_newest_alerts_and_drops_the_oldest(cfg_with_rates):
     rows = [                             # newest first, as pending_alerts returns them
-        {"severity": "digest", "rule": "watchlist_level", "time": f"2026-12-0{i}T10:00:00Z",
-         "message": "x" * 200}
+        {"id": i, "severity": "digest", "rule": "watchlist_level",
+         "time": f"2026-12-0{i}T10:00:00Z", "message": "x" * 200}
         for i in range(8, 0, -1)
     ]
     text = compose(rows, "Summary here.", limit=900)

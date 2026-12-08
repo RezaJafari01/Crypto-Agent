@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import os
 import re
+from collections.abc import Set
 from dataclasses import dataclass
 from datetime import timedelta
 
@@ -550,15 +551,24 @@ def governance_section(proposals: list[Proposal], issues: list[str], days: int) 
 
 
 # ------------------------------------------------------------- assembly
+def first_fired(when: str) -> str:
+    """How a resend names its original time, so a late alert does not read as new."""
+    return f"first fired {when}"
+
+
 def compose(
     pending: list,
     summary_text: str,
     governance: str = "",
     weekly: str = "",
-    retried: int = 0,
+    retried: Set[int] = frozenset(),
     limit: int = 3800,
 ) -> str:
-    """The whole message, newest alerts first, cut to fit one Telegram message."""
+    """The whole message, newest alerts first, cut to fit one Telegram message.
+
+    `retried` holds the ids that failed to send earlier: their block names the
+    time they first fired, so a late alert does not read as a fresh one.
+    """
     parts = [f"Crypto monitor digest — {utc_now()[:10]}", summary_text]
     if weekly:
         parts.append(f"Weekly review\n{weekly}")
@@ -570,14 +580,15 @@ def compose(
         # heading says which of the two it is carrying.
         head = (
             f"Alerts since the last digest — {len(pending)}"
-            f" ({retried} retried after a failed send)"
+            f" ({len(retried)} retried after a failed send)"
             if retried
             else f"Held alerts — {len(pending)} since the last digest"
         )
         blocks: list[str] = []
         used = sum(len(part) for part in parts) + len(head)
         for row in pending:
-            block = f"[{row['severity']}] {row['rule']} — {row['time']}\n{row['message']}"
+            when = first_fired(row["time"]) if int(row["id"]) in retried else row["time"]
+            block = f"[{row['severity']}] {row['rule']} — {when}\n{row['message']}"
             if used + len(block) > limit:
                 break
             blocks.append(block)
