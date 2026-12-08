@@ -15,6 +15,7 @@ from .config import MONITOR_DIR, SECRET_KEY_RE, Config, ConfigError, load_config
 from .digest import (
     collect_facts,
     compose,
+    first_fired,
     gaps_from_status,
     governance_section,
     summary as build_summary,
@@ -167,7 +168,7 @@ def _retry_failed(notifier: Notifier, store: Store, cfg: Config) -> int:
     sent = 0
     for row in store.retry_alerts(within_hours=RETRY_WITHIN_HOURS, cap=room):
         try:
-            notifier.send_text(row["message"])
+            notifier.send_text(f"Late alert — {first_fired(row['time'])}\n{row['message']}")
         except NotifyError as exc:
             print(f"  retry failed  {row['rule']}: {exc}")
             continue
@@ -1030,8 +1031,9 @@ def cmd_digest(cfg: Config, force_governance: bool = False) -> int:
                 "TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID are not set in monitor/.env"
             )
 
+        retried_ids = {int(row["id"]) for row in retries}
         body = compose(
-            pending, text, governance=governance, weekly=weekly, retried=len(retries)
+            pending, text, governance=governance, weekly=weekly, retried=retried_ids
         )
         try:
             notifier.send_text(body)
@@ -1042,7 +1044,6 @@ def cmd_digest(cfg: Config, force_governance: bool = False) -> int:
         # A retry is the same alert arriving late, so it must not restart the
         # rule's cooldown. Only the rows held for quiet hours or the cap are
         # alerts the rule has heard nothing back on yet.
-        retried_ids = {int(row["id"]) for row in retries}
         for row in pending:
             store.set_delivery(int(row["id"]), True, "ok")
             if int(row["id"]) not in retried_ids:
