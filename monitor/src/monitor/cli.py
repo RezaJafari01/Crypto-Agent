@@ -8,6 +8,7 @@ import re
 import sys
 from datetime import timedelta
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from . import __version__, heartbeat, positionstate
 from .config import MONITOR_DIR, SECRET_KEY_RE, Config, ConfigError, load_config
@@ -598,7 +599,8 @@ def cmd_status(cfg: Config) -> int:
         print(f"crypto monitor {__version__} — status")
         print(f"config        {cfg.path}")
         print(f"database      {cfg.db_path}  (snapshots: {store.snapshot_count()})")
-        print(f"env           TELEGRAM_BOT_TOKEN {token_set} · TELEGRAM_CHAT_ID {chat_set}")
+        print(f"env           TELEGRAM_BOT_TOKEN {token_set} · TELEGRAM_CHAT_ID {chat_set}"
+              f" · TELEGRAM_PROXY {_proxy_state()}")
         print(f"wallet        {wallet.label} {wallet.chain} "
               f"{wallet.address if wallet.configured else '(not configured)'}")
 
@@ -914,6 +916,21 @@ def _env(name: str) -> str:
     return (os.environ.get(name) or "").strip()
 
 
+def _proxy_state() -> str:
+    """TELEGRAM_PROXY as far as it is safe to print: no user or password in it."""
+    raw = _env("TELEGRAM_PROXY")
+    if not raw:
+        return "not set"
+    try:
+        parts = urlsplit(raw)
+        where = f"{parts.scheme}://{parts.hostname or '?'}"
+        if parts.port:
+            where += f":{parts.port}"
+    except ValueError:
+        return "set, but unreadable"
+    return f"{where} (credentials set, not shown)" if (parts.username or parts.password) else where
+
+
 # -------------------------------------------------------------- digest
 DIGEST_STALE_HOURS = 26.0   # one digest a day, plus two hours of slack
 
@@ -1071,6 +1088,9 @@ def cmd_check_keys(cfg: Config) -> int:
     line("env", bool(token and chat),
          f"TELEGRAM_BOT_TOKEN {'set' if token else 'MISSING'} · "
          f"TELEGRAM_CHAT_ID {'set' if chat else 'MISSING'}")
+    # Informational: set here does not prove the proxy works. The telegram line
+    # below answers that, because getMe goes through the same proxy.
+    line("proxy", None, f"TELEGRAM_PROXY {_proxy_state()}")
 
     # The exchange key is verified from the exchange's own answer, never from
     # the account's canTrade/canWithdraw flags: those describe the account, not
