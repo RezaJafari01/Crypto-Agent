@@ -61,6 +61,18 @@ def test_proxy_is_passed_for_both_schemes(cfg, store, monkeypatch):
     assert calls[0]["proxies"] == {"http": PROXY, "https": PROXY}
 
 
+def test_get_me_goes_through_the_same_proxy(cfg, store, monkeypatch):
+    # check-keys' telegram line rests on this: getMe must carry the proxy too.
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:abc")
+    monkeypatch.setenv("TELEGRAM_PROXY", PROXY)
+    calls = capture(monkeypatch)
+
+    Notifier(cfg, store).get_me()
+
+    assert calls[0]["url"].endswith("/getMe")
+    assert calls[0]["proxies"] == {"http": PROXY, "https": PROXY}
+
+
 def test_dead_proxy_error_does_not_leak_the_token(cfg, store, monkeypatch):
     token = "123456:secret"
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", token)
