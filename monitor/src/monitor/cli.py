@@ -143,6 +143,39 @@ def _ensure_portfolio_basis(store: Store) -> None:
 
 
 # ---------------------------------------------------------------- once
+RETRY_WITHIN_HOURS = 6.0    # older failures wait for the 08:00 digest
+
+
+def _retry_failed(notifier: Notifier, store: Store, cfg: Config) -> int:
+    """One more attempt at the sends that failed in an earlier run.
+
+    The digest stays the backstop, so this only reaches six hours back; it keeps
+    a short outage or a proxy hiccup from costing a day. It runs before this
+    run's own sends, so a message that just failed is not tried twice within the
+    same minute, and it spends only the hour's remaining headroom, so the alert
+    cap still means what it says.
+
+    The rule's cooldown is left alone: the alert was due when the rule fired, so
+    delivering it late must not push the next alert about that rule out again.
+    """
+    if not notifier.configured:
+        return 0
+    hour_ago = iso(parse_iso(utc_now()) - timedelta(hours=1))
+    room = cfg.thresholds.max_alerts_per_hour - store.delivered_since(hour_ago)
+    if room <= 0:
+        return 0
+    sent = 0
+    for row in store.retry_alerts(within_hours=RETRY_WITHIN_HOURS, cap=room):
+        try:
+            notifier.send_text(row["message"])
+        except NotifyError as exc:
+            print(f"  retry failed  {row['rule']}: {exc}")
+            continue
+        store.set_delivery(int(row["id"]), True, "ok")
+        sent += 1
+    return sent
+
+
 def cmd_once(cfg: Config) -> int:
     with _open(cfg) as store:
         _ensure_portfolio_basis(store)
@@ -324,6 +357,7 @@ def cmd_once(cfg: Config) -> int:
         )
 
         notifier = Notifier(cfg, store)
+        retried = _retry_failed(notifier, store, cfg)
         results = notifier.deliver(events)
 
         print(f"rules       {len(events)} event(s)")
@@ -336,6 +370,8 @@ def cmd_once(cfg: Config) -> int:
 
         if not events:
             print("alerts      none this run (silence is the expected case)")
+        if retried:
+            print(f"retries     {retried} earlier failed send(s) delivered")
 
         # Sent last, so a ping means a run got all the way through, and a /fail
         # ping means it got through without being able to read everything. It is
@@ -679,7 +715,7 @@ def cmd_status(cfg: Config) -> int:
         if awaiting:
             print(
                 f"awaiting retry      {len(awaiting)} failed send(s) within 24h"
-                " (the next digest carries up to 5)"
+                " (the next poll retries those under 6h, the digest the rest)"
             )
         lost = store.undelivered_alerts()
         if lost:
@@ -1003,9 +1039,14 @@ def cmd_digest(cfg: Config, force_governance: bool = False) -> int:
             return _fail(str(exc))
 
         store.record_snapshot("digest", "sent", 1, "COUNT", utc_now())
+        # A retry is the same alert arriving late, so it must not restart the
+        # rule's cooldown. Only the rows held for quiet hours or the cap are
+        # alerts the rule has heard nothing back on yet.
+        retried_ids = {int(row["id"]) for row in retries}
         for row in pending:
             store.set_delivery(int(row["id"]), True, "ok")
-            store.mark_rule_fired(row["rule"])
+            if int(row["id"]) not in retried_ids:
+                store.mark_rule_fired(row["rule"])
         if proposals:
             mark_seen(store, proposals)
 

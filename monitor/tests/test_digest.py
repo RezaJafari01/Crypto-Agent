@@ -140,6 +140,44 @@ def test_the_digest_resends_a_failed_alert_and_marks_it_delivered(
     assert (row["delivered"], row["delivery"]) == (1, "ok")
 
 
+def test_a_digest_retry_leaves_the_cooldown_alone_but_a_held_alert_does_not(
+    cfg_with_rates, monkeypatch
+):
+    """A resend is the same alert arriving late; a held one reaches the rule now."""
+    from monitor import cli
+
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+
+    class FakeNotifier:
+        def __init__(self, cfg, store):
+            self.configured = True
+
+        def send_text(self, text):
+            pass
+
+    monkeypatch.setattr(cli, "Notifier", FakeNotifier)
+    fired_at = "2000-01-01T00:00:00Z"
+    with Store(cfg_with_rates.db_path) as store:
+        _insert_alert(store, "gas_cost_share", 60, "failed")
+        _insert_alert(store, "watchlist_level", 60, "quiet")
+        for rule in ("gas_cost_share", "watchlist_level"):
+            store.mark_rule_fired(rule)
+            store.conn.execute(
+                "UPDATE rule_state SET last_fired=? WHERE rule=?", (fired_at, rule)
+            )
+        store.conn.commit()
+
+    assert cli.cmd_digest(cfg_with_rates) == 0
+
+    with Store(cfg_with_rates.db_path) as store:
+        retried = store.rule_state("gas_cost_share")
+        held = store.rule_state("watchlist_level")
+    assert retried["last_fired"] == fired_at
+    assert retried["counter"] == 1
+    assert held["last_fired"] != fired_at
+    assert held["counter"] == 2
+
+
 def test_undelivered_alerts_are_only_those_past_the_retry_window(cfg_with_rates):
     """A fresh failure is a retry; an old one is a permanent gap in the record."""
     with Store(cfg_with_rates.db_path) as store:
