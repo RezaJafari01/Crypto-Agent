@@ -18,6 +18,17 @@ All commands below run from this directory.
 unusable, so after a workspace restore that one command is enough to bring the
 runner back. Secrets live in `.env`, which is gitignored.
 
+## Alerts
+
+Alerts go to one Telegram chat. `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` in
+`.env` point at it, and `monitor test-alert` proves delivery. Where
+api.telegram.org is not reachable directly, `TELEGRAM_PROXY` in the same file
+sends the Telegram calls through a local http proxy and leaves price, rpc and
+heartbeat traffic alone. `monitor status` prints that setting, and
+`monitor check-keys` names the route its `getMe` call took. An empty value does
+not mean a direct route: `requests` also reads `HTTPS_PROXY`, `HTTP_PROXY` and
+`ALL_PROXY` from the environment.
+
 ## The digest
 
     bin/monitor digest                 # send it now, as the 08:00 job does
