@@ -1090,7 +1090,8 @@ def cmd_check_keys(cfg: Config) -> int:
          f"TELEGRAM_CHAT_ID {'set' if chat else 'MISSING'}")
     # Informational: set here does not prove the proxy works. The telegram line
     # below answers that, because getMe goes through the same proxy.
-    line("proxy", None, f"TELEGRAM_PROXY {_proxy_state()}")
+    tested = " — tested by the telegram line" if _env("TELEGRAM_PROXY") else ""
+    line("proxy", None, f"TELEGRAM_PROXY {_proxy_state()}{tested}")
 
     # The exchange key is verified from the exchange's own answer, never from
     # the account's canTrade/canWithdraw flags: those describe the account, not
@@ -1151,12 +1152,20 @@ def cmd_check_keys(cfg: Config) -> int:
     line("source scan", not hits, "no route names for trading or moving funds" if not hits else f"found: {hits}")
 
     notifier = Notifier(cfg, Store(cfg.db_path))
+    # Named on success too: requests sends the call through the proxy when it is
+    # set, and a dead one raises instead of answering, so a reply here means the
+    # proxy carried it. Direct is the same fact the other way round.
+    route = (
+        f"through TELEGRAM_PROXY {_proxy_state()}"
+        if notifier.proxy
+        else "direct, no TELEGRAM_PROXY"
+    )
     if token:
         try:
             me = notifier.get_me()
-            line("telegram", True, f"@{me['result'].get('username')} reachable")
+            line("telegram", True, f"@{me['result'].get('username')} reachable {route}")
         except NotifyError as exc:
-            line("telegram", None, str(exc))
+            line("telegram", None, f"not reachable {route} — {exc}")
     else:
         line("telegram", None, "token not set, delivery unverified")
 
