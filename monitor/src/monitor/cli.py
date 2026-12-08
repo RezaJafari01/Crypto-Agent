@@ -1089,9 +1089,9 @@ def cmd_check_keys(cfg: Config) -> int:
          f"TELEGRAM_BOT_TOKEN {'set' if token else 'MISSING'} · "
          f"TELEGRAM_CHAT_ID {'set' if chat else 'MISSING'}")
     # Informational: set here does not prove the proxy works. The telegram line
-    # below answers that, because getMe goes through the same proxy.
-    tested = " — tested by the telegram line" if _env("TELEGRAM_PROXY") else ""
-    line("proxy", None, f"TELEGRAM_PROXY {_proxy_state()}{tested}")
+    # below is the one that tries it, because getMe goes through the same proxy.
+    state = _proxy_state()
+    line("proxy", None, f"TELEGRAM_PROXY {state}")
 
     # The exchange key is verified from the exchange's own answer, never from
     # the account's canTrade/canWithdraw flags: those describe the account, not
@@ -1152,13 +1152,15 @@ def cmd_check_keys(cfg: Config) -> int:
     line("source scan", not hits, "no route names for trading or moving funds" if not hits else f"found: {hits}")
 
     notifier = Notifier(cfg, Store(cfg.db_path))
-    # Named on success too: requests sends the call through the proxy when it is
-    # set, and a dead one raises instead of answering, so a reply here means the
-    # proxy carried it. Direct is the same fact the other way round.
+    # Named on success too, as the configured route rather than a proof: a dead
+    # proxy raises instead of answering, so a reply means the call did not fail
+    # at the proxy. It cannot show a proxy that silently let the call go direct.
+    # "no TELEGRAM_PROXY" rather than "direct": requests would still use
+    # HTTPS_PROXY from the environment, and this command does not read that.
     route = (
-        f"through TELEGRAM_PROXY {_proxy_state()}"
+        f"through TELEGRAM_PROXY {state}"
         if notifier.proxy
-        else "direct, no TELEGRAM_PROXY"
+        else "with no TELEGRAM_PROXY set"
     )
     if token:
         try:
