@@ -98,6 +98,75 @@ def test_dead_proxy_error_does_not_leak_the_token(cfg, store, monkeypatch):
     assert "ProxyError" in message
 
 
+def test_a_failed_send_is_retried_on_the_next_poll(cfg, store, monkeypatch):
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:abc")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "42")
+    alert_id = store.record_alert("peg_depeg", "critical", "USDT slipped", "fp:1")
+    store.set_delivery(alert_id, False, "failed")
+    calls = capture(monkeypatch)
+
+    sent = cli._retry_failed(Notifier(cfg, store), store, cfg)
+
+    assert sent == 1
+    assert calls[0]["json"]["text"] == "USDT slipped"
+    row = store.conn.execute(
+        "SELECT delivered, delivery FROM alerts WHERE id=?", (alert_id,)
+    ).fetchone()
+    assert (row["delivered"], row["delivery"]) == (1, "ok")
+
+
+def test_a_retry_does_not_restart_the_rules_cooldown(cfg, store, monkeypatch):
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:abc")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "42")
+    alert_id = store.record_alert("peg_depeg", "critical", "USDT slipped", "fp:1")
+    store.set_delivery(alert_id, False, "failed")
+    store.mark_rule_fired("peg_depeg")
+    fired_at = "2000-01-01T00:00:00Z"
+    with store.conn:
+        store.conn.execute(
+            "UPDATE rule_state SET last_fired=? WHERE rule=?", (fired_at, "peg_depeg")
+        )
+    capture(monkeypatch)
+
+    assert cli._retry_failed(Notifier(cfg, store), store, cfg) == 1
+
+    state = store.rule_state("peg_depeg")
+    assert state["last_fired"] == fired_at
+    assert state["counter"] == 1
+
+
+def test_a_failed_send_older_than_the_retry_window_waits_for_the_digest(
+    cfg, store, monkeypatch
+):
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:abc")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "42")
+    alert_id = store.record_alert("peg_depeg", "critical", "USDT slipped", "fp:1")
+    store.set_delivery(alert_id, False, "failed")
+    with store.conn:
+        store.conn.execute(
+            "UPDATE alerts SET time=? WHERE id=?",
+            ("2000-01-01T00:00:00Z", alert_id),
+        )
+    calls = capture(monkeypatch)
+
+    assert cli._retry_failed(Notifier(cfg, store), store, cfg) == 0
+    assert calls == []
+
+
+def test_a_full_hour_leaves_no_room_for_the_retry(cfg, store, monkeypatch):
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:abc")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "42")
+    for n in range(cfg.thresholds.max_alerts_per_hour):
+        ok_id = store.record_alert("gas_spike", "warn", "gas up", f"fp:ok:{n}")
+        store.set_delivery(ok_id, True, "ok")
+    failed_id = store.record_alert("peg_depeg", "critical", "USDT slipped", "fp:1")
+    store.set_delivery(failed_id, False, "failed")
+    calls = capture(monkeypatch)
+
+    assert cli._retry_failed(Notifier(cfg, store), store, cfg) == 0
+    assert calls == []
+
+
 def test_status_names_the_proxy_without_its_credentials(cfg, capsys, monkeypatch):
     monkeypatch.setenv("TELEGRAM_PROXY", "http://bob:hunter2@127.0.0.1:2080")
     assert cli.cmd_status(cfg) == 0
