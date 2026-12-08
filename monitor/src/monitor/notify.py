@@ -32,6 +32,10 @@ class Notifier:
         self.store = store
         self.token = (os.environ.get("TELEGRAM_BOT_TOKEN") or "").strip()
         self.chat_id = (os.environ.get("TELEGRAM_CHAT_ID") or "").strip()
+        # Optional, and only for this transport: where api.telegram.org is not
+        # reachable directly, alerts go through a local http proxy. Price, rpc
+        # and heartbeat traffic do not use it.
+        self.proxy = (os.environ.get("TELEGRAM_PROXY") or "").strip()
 
     @property
     def configured(self) -> bool:
@@ -52,6 +56,7 @@ class Notifier:
                 json=payload,
                 timeout=15,
                 headers={"User-Agent": "crypto-monitor/0.1 (read-only; phase 1)"},
+                proxies={"http": self.proxy, "https": self.proxy} if self.proxy else None,
             )
         except Exception as exc:  # noqa: BLE001
             raise NotifyError(self.redact(f"telegram {method} failed: {type(exc).__name__}: {exc}")) from exc
