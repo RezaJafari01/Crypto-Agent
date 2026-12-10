@@ -28,9 +28,8 @@ heartbeat traffic alone. An http proxy works as it comes, and a socks one works
 through PySocks, which comes with the requirements. `monitor status` prints that
 setting. `monitor check-keys` names the route its `getMe` call took, and fails on
 a value that cannot work or a call that does not get through. An empty value
-does not mean a direct route:
-`requests` also reads `HTTPS_PROXY`, `HTTP_PROXY` and `ALL_PROXY` from the
-environment.
+does not mean a direct route: `requests` also reads `HTTPS_PROXY`, `HTTP_PROXY`
+and `ALL_PROXY` from the environment.
 
 ## The digest
 
