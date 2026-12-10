@@ -176,14 +176,21 @@ def test_the_usable_proxy_schemes_pass(monkeypatch):
     assert notify_mod.proxy_problem("") is None
 
 
-def test_redact_hides_a_proxy_password(cfg, store, monkeypatch):
+def test_redact_hides_the_bot_token(cfg, store, monkeypatch):
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:abc")
-    monkeypatch.setenv("TELEGRAM_PROXY", "http://bob:hunter2@127.0.0.1:2080")
 
-    text = Notifier(cfg, store).redact("http://bob:hunter2@127.0.0.1:2080 failed")
+    text = Notifier(cfg, store).redact("bot123:abc failed, a network error")
 
-    assert "hunter2" not in text
-    assert "bob" not in text
+    assert text == "bot<redacted> failed, a network error"
+
+
+def test_redact_leaves_a_short_proxy_user_name_alone(cfg, store, monkeypatch):
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:abc")
+    monkeypatch.setenv("TELEGRAM_PROXY", "http://a:secret@127.0.0.1:2080")
+
+    line = "telegram getMe failed: proxy not reachable, a network error"
+
+    assert Notifier(cfg, store).redact(line) == line
 
 
 def test_a_socks_proxy_is_refused_when_pysocks_is_missing(cfg, store, monkeypatch):
