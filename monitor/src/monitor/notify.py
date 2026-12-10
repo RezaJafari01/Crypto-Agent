@@ -179,7 +179,8 @@ class Notifier:
 
     def _hour_count(self) -> int:
         # By send time, not raise time: a late retry spends a slot in the hour
-        # it actually leaves, so a backlog cannot all go out at once.
+        # it actually leaves, so a backlog cannot all go out at once. The unit
+        # is alerts, not messages: a digest stamps every held alert it carried.
         return self.store.sent_since(iso(parse_iso(utc_now()) - timedelta(hours=1)))
 
     def deliver(self, events: list[Event]) -> list[tuple[Event, str, str]]:
