@@ -74,6 +74,18 @@ def proxy_problem(proxy: str) -> str | None:
     return None
 
 
+def _failed(method: str, exc: Exception) -> str:
+    """One short line for a call that failed, built without the error's own text.
+
+    requests puts its retry boilerplate and the request url in that text, and
+    the url holds the bot token. Neither is safe to store or useful to read, so
+    the words here are fixed.
+    """
+    if isinstance(exc, requests.exceptions.ProxyError):
+        return f"telegram {method} failed: proxy not reachable"
+    return f"telegram {method} failed: {type(exc).__name__}"
+
+
 class Notifier:
     def __init__(self, cfg: Config, store: Store):
         self.cfg = cfg
@@ -92,6 +104,13 @@ class Notifier:
     def redact(self, text: str) -> str:
         if self.token:
             text = text.replace(self.token, "<redacted>")
+        # A proxy error does not name the proxy password today, but the library
+        # prints proxy urls in other errors, and this text is stored and shown.
+        if self.proxy:
+            parts = urlsplit(self.proxy)
+            for secret in (parts.password, parts.username):
+                if secret:
+                    text = text.replace(secret, "<redacted>")
         return text
 
     # -- transport -------------------------------------------------------
@@ -110,7 +129,7 @@ class Notifier:
                 proxies={"http": self.proxy, "https": self.proxy} if self.proxy else None,
             )
         except Exception as exc:  # noqa: BLE001
-            raise NotifyError(self.redact(f"telegram {method} failed: {type(exc).__name__}: {exc}")) from exc
+            raise NotifyError(self.redact(_failed(method, exc))) from exc
 
         try:
             body = resp.json()
