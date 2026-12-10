@@ -113,7 +113,9 @@ class Store:
             self.conn.execute(
                 "UPDATE alerts SET sent_at=time WHERE delivered=1 AND sent_at IS NULL"
             )
-            version = SCHEMA_VERSION
+            # The step's own number, not the constant: a later step must not
+            # find the version already bumped past it.
+            version = 2
         self.conn.execute(f"PRAGMA user_version={version}")
 
     # -- snapshots -------------------------------------------------------
@@ -259,7 +261,7 @@ class Store:
         before a retry sends it. Counting that column would let a backlog all
         leave at once: every late retry was raised outside the window, so none
         of them would spend a slot. `sent_at` is stamped when the send is
-        accepted, so the count follows the real traffic of the last hour.
+        accepted, so the count follows the alerts that left in the last hour.
         """
         row = self.conn.execute(
             "SELECT COUNT(*) AS n FROM alerts WHERE sent_at>=?", (when,)
