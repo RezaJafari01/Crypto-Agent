@@ -1130,12 +1130,11 @@ def cmd_check_keys(cfg: Config) -> int:
     line("env", bool(token and chat),
          f"TELEGRAM_BOT_TOKEN {'set' if token else 'MISSING'} · "
          f"TELEGRAM_CHAT_ID {'set' if chat else 'MISSING'}")
-    # Informational: set here does not prove the proxy works. The telegram line
-    # below is the one that tries it, because getMe goes through the same proxy.
+    # Set does not prove the route works: the telegram line is the one that
+    # tries it. But a value requests cannot use is a FAIL, not a warn, because
+    # it makes every telegram send impossible.
     state = _proxy_state()
-    problem = proxy_problem(_env("TELEGRAM_PROXY") or "")
-    # A FAIL, not a warn: an unusable value makes every telegram send impossible,
-    # which a key check must not pass over as if the setup were sound.
+    problem = proxy_problem(_env("TELEGRAM_PROXY"))
     line(
         "proxy",
         False if problem else None,

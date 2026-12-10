@@ -24,12 +24,12 @@ Alerts go to one Telegram chat. `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` in
 `.env` point at it, and `monitor test-alert` proves delivery. Where
 api.telegram.org is not reachable directly, `TELEGRAM_PROXY` in the same file
 sends the Telegram calls through a local proxy and leaves price, rpc and
-heartbeat traffic alone. An http proxy works as it comes; a socks one needs the
-PySocks package, and is refused with a message naming the setting when that is
-missing. `monitor status` prints that setting, and `monitor check-keys` names the
-route its `getMe` call took, and fails on an unusable value. An empty value does
-not mean a direct route: `requests` also reads `HTTPS_PROXY`, `HTTP_PROXY` and
-`ALL_PROXY` from the environment.
+heartbeat traffic alone. An http proxy works as it comes, and a socks one works
+through PySocks, which comes with the requirements. `monitor status` prints that
+setting. `monitor check-keys` names the route its `getMe` call took, and fails on
+a value that cannot work. An empty value does not mean a direct route:
+`requests` also reads `HTTPS_PROXY`, `HTTP_PROXY` and `ALL_PROXY` from the
+environment.
 
 ## The digest
 
