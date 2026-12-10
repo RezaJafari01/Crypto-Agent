@@ -5,6 +5,5 @@ python-dotenv>=1.0
 # read-only subscription to each pool's Swap events; nothing else in the
 # program needs a socket.
 websocket-client>=1.7
-# socks:// support for TELEGRAM_PROXY. requests imports this package as `socks`;
-# without it a socks value is refused before the call.
+# socks:// support for TELEGRAM_PROXY; requests imports it as `socks`.
 PySocks>=1.7

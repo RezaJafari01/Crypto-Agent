@@ -14,6 +14,7 @@ from monitor import cli
 from monitor.notify import Notifier, NotifyError
 
 PROXY = "http://127.0.0.1:2080"
+SOCKS = "socks5://127.0.0.1:1080"
 
 
 class FakeResponse:
@@ -32,6 +33,14 @@ def capture(monkeypatch) -> list[dict]:
 
     monkeypatch.setattr(notify_mod.requests, "post", fake_post)
     return calls
+
+
+def socks_setup(monkeypatch, pysocks: bool) -> None:
+    """Telegram configured with a socks proxy, with PySocks present or not."""
+    monkeypatch.setattr(notify_mod, "_socks_support", lambda: pysocks)
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:abc")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "42")
+    monkeypatch.setenv("TELEGRAM_PROXY", SOCKS)
 
 
 @pytest.mark.parametrize("value", [None, "   "])
@@ -100,10 +109,7 @@ def test_dead_proxy_error_does_not_leak_the_token(cfg, store, monkeypatch):
 
 def test_a_socks_proxy_is_refused_when_pysocks_is_missing(cfg, store, monkeypatch):
     """requests' own error for this names neither TELEGRAM_PROXY nor the fix."""
-    monkeypatch.setattr(notify_mod, "_socks_support", lambda: False)
-    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:abc")
-    monkeypatch.setenv("TELEGRAM_CHAT_ID", "42")
-    monkeypatch.setenv("TELEGRAM_PROXY", "socks5://127.0.0.1:1080")
+    socks_setup(monkeypatch, pysocks=False)
     calls = capture(monkeypatch)
 
     with pytest.raises(NotifyError) as refused:
@@ -116,22 +122,16 @@ def test_a_socks_proxy_is_refused_when_pysocks_is_missing(cfg, store, monkeypatc
 
 def test_a_socks_proxy_is_used_when_pysocks_is_installed(cfg, store, monkeypatch):
     """The refusal is about the missing package, not about socks as such."""
-    monkeypatch.setattr(notify_mod, "_socks_support", lambda: True)
-    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:abc")
-    monkeypatch.setenv("TELEGRAM_CHAT_ID", "42")
-    monkeypatch.setenv("TELEGRAM_PROXY", "socks5://127.0.0.1:1080")
+    socks_setup(monkeypatch, pysocks=True)
     calls = capture(monkeypatch)
 
     Notifier(cfg, store).send_text("hello")
 
-    assert calls[0]["proxies"]["https"] == "socks5://127.0.0.1:1080"
+    assert calls[0]["proxies"]["https"] == SOCKS
 
 
 def test_check_keys_fails_on_a_socks_proxy_instead_of_confirming(cfg, monkeypatch, capsys):
-    monkeypatch.setattr(notify_mod, "_socks_support", lambda: False)
-    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:abc")
-    monkeypatch.setenv("TELEGRAM_CHAT_ID", "42")
-    monkeypatch.setenv("TELEGRAM_PROXY", "socks5://127.0.0.1:1080")
+    socks_setup(monkeypatch, pysocks=False)
     # The command reads this file to scan it for credentials.
     cfg.path.write_text("base_currency: USD\n", encoding="utf-8")
 
@@ -144,10 +144,7 @@ def test_check_keys_fails_on_a_socks_proxy_instead_of_confirming(cfg, monkeypatc
 
 
 def test_the_poll_retry_reports_a_socks_proxy_instead_of_sending(cfg, store, monkeypatch):
-    monkeypatch.setattr(notify_mod, "_socks_support", lambda: False)
-    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:abc")
-    monkeypatch.setenv("TELEGRAM_CHAT_ID", "42")
-    monkeypatch.setenv("TELEGRAM_PROXY", "socks5://127.0.0.1:1080")
+    socks_setup(monkeypatch, pysocks=False)
     alert_id = store.record_alert("peg_depeg", "critical", "USDT slipped", "fp:1")
     store.set_delivery(alert_id, False, "failed")
     calls = capture(monkeypatch)

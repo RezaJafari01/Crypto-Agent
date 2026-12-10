@@ -36,10 +36,9 @@ def _socks_support() -> bool:
 def proxy_problem(proxy: str) -> str | None:
     """Why this TELEGRAM_PROXY value cannot work here, or None when it can.
 
-    requests reads a socks:// value only with the PySocks package, and its own
-    error for a missing one names neither the setting nor the fix. Without it
-    the value is refused here, before the request, so both the send path and
-    check-keys say what to change. With it a socks value is left to requests.
+    requests reads a socks:// value only with PySocks, and its own error for a
+    missing one names neither the setting nor the fix. So the value is refused
+    here, before the request: the send path and check-keys both say what to do.
     """
     scheme = urlsplit(proxy or "").scheme.lower()
     if not scheme.startswith("socks") or _socks_support():
@@ -58,8 +57,8 @@ class Notifier:
         self.token = (os.environ.get("TELEGRAM_BOT_TOKEN") or "").strip()
         self.chat_id = (os.environ.get("TELEGRAM_CHAT_ID") or "").strip()
         # Optional, and only for this transport: where api.telegram.org is not
-        # reachable directly, alerts go through a local http proxy. Price, rpc
-        # and heartbeat traffic do not use it.
+        # reachable directly, alerts go through a local proxy, http or socks.
+        # Price, rpc and heartbeat traffic do not use it.
         self.proxy = (os.environ.get("TELEGRAM_PROXY") or "").strip()
 
     @property
