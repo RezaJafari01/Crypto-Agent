@@ -1,6 +1,6 @@
 """Telegram delivery for a private chat only.
 
-Two limits, both enforced here: at most 10 delivered alerts per hour, and no
+Two limits, both enforced here: at most 10 Telegram messages per hour, and no
 digest-tier alert during quiet hours. Phase 1 sends no digest-tier events and
 has no digest to hold one for, so nothing here waits for morning.
 Alerts that do not go out are stored with the reason instead of vanishing.
@@ -179,8 +179,9 @@ class Notifier:
 
     def _hour_count(self) -> int:
         # By send time, not raise time: a late retry spends a slot in the hour
-        # it actually leaves, so a backlog cannot all go out at once. The unit
-        # is alerts, not messages: a digest stamps every held alert it carried.
+        # it actually leaves, so a backlog cannot all go out at once. The unit is
+        # messages: a digest that carries ten held alerts spends one slot, so it
+        # cannot block the next hour's alerts.
         return self.store.sent_since(iso(parse_iso(utc_now()) - timedelta(hours=1)))
 
     def deliver(self, events: list[Event]) -> list[tuple[Event, str, str]]:
@@ -225,6 +226,7 @@ class Notifier:
                 continue
 
             self.store.set_delivery(alert_id, True, "ok")
+            self.store.record_send()
             self.store.mark_rule_fired(event.rule)
             results.append((event, "ok", ""))
 

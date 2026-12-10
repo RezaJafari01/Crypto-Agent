@@ -448,6 +448,7 @@ def _fill_hour(cfg, store, keep_free: int) -> None:
     for n in range(cfg.thresholds.max_alerts_per_hour - keep_free):
         ok_id = store.record_alert("gas_spike", "warn", "gas up", f"fp:ok:{n}")
         store.set_delivery(ok_id, True, "ok")
+        store.record_send()
 
 
 def test_the_retry_leaves_the_last_slot_to_a_live_critical_alert(cfg, store, monkeypatch):
@@ -528,6 +529,7 @@ def test_a_full_hour_leaves_no_room_for_the_retry(cfg, store, monkeypatch):
     for n in range(cfg.thresholds.max_alerts_per_hour):
         ok_id = store.record_alert("gas_spike", "warn", "gas up", f"fp:ok:{n}")
         store.set_delivery(ok_id, True, "ok")
+        store.record_send()
     failed_id = store.record_alert("peg_depeg", "critical", "USDT slipped", "fp:1")
     store.set_delivery(failed_id, False, "failed")
     calls = capture(monkeypatch)

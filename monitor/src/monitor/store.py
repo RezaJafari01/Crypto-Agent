@@ -43,6 +43,11 @@ CREATE TABLE IF NOT EXISTS alerts (
     sent_at     TEXT                     -- when the send was accepted, NULL if never sent
 );
 
+CREATE TABLE IF NOT EXISTS sends (
+    id  INTEGER PRIMARY KEY AUTOINCREMENT,
+    at  TEXT NOT NULL                  -- when telegram accepted one message
+);
+
 CREATE TABLE IF NOT EXISTS rule_state (
     rule       TEXT PRIMARY KEY,
     last_fired TEXT,
@@ -52,6 +57,7 @@ CREATE TABLE IF NOT EXISTS rule_state (
 CREATE INDEX IF NOT EXISTS idx_snapshots_key_time ON snapshots (key, time);
 CREATE INDEX IF NOT EXISTS idx_alerts_time ON alerts (time);
 CREATE INDEX IF NOT EXISTS idx_alerts_fingerprint ON alerts (fingerprint);
+CREATE INDEX IF NOT EXISTS idx_sends_at ON sends (at);
 """
 
 # How many one-shot fixes Store._migrate has. `PRAGMA user_version` holds it, so
@@ -117,9 +123,12 @@ class Store:
         )
 
     def _migrate_alert_send_time(self) -> None:
-        # The hourly cap counts sends by when they left, so the row needs the time
-        # it was sent as well as the time it was raised. An older send has no such
-        # record; the raise time is the only time it has.
+        # A sent alert records when its message was accepted, beside the time the
+        # rule raised it. An older send has no such record; the raise time is the
+        # only time it has.
+        #
+        # `sends` needs no step of its own: it arrives empty with this schema, and
+        # the cap looks back only one hour, so old history would not count.
         columns = {row["name"] for row in self.conn.execute("PRAGMA table_info(alerts)")}
         if "sent_at" not in columns:
             self.conn.execute("ALTER TABLE alerts ADD COLUMN sent_at TEXT")
@@ -247,13 +256,24 @@ class Store:
     def set_delivery(self, alert_id: int, delivered: bool, delivery: str) -> None:
         """Record what happened to one alert, and stamp the send time if it went.
 
-        `sent_at` is the time the send was accepted, not the time the rule fired.
-        A send that was not accepted leaves it NULL: it never occupied a slot.
+        `sent_at` is the time the alert's message was accepted, not the time the
+        rule fired. Every alert a digest carried gets the same stamp, because one
+        message carried them all. A send that was not accepted leaves it NULL: it
+        never went out.
         """
         self.conn.execute(
             "UPDATE alerts SET delivered=?, delivery=?, sent_at=? WHERE id=?",
             (1 if delivered else 0, delivery, utc_now() if delivered else None, alert_id),
         )
+        self.conn.commit()
+
+    def record_send(self) -> None:
+        """One row per Telegram message the api accepted.
+
+        The hourly cap counts these rows, not alert rows: one digest message can
+        carry several held alerts and must spend one slot for all of them.
+        """
+        self.conn.execute("INSERT INTO sends (at) VALUES (?)", (utc_now(),))
         self.conn.commit()
 
     def alerts_since(self, when: str) -> list[sqlite3.Row]:
@@ -264,16 +284,17 @@ class Store:
         )
 
     def sent_since(self, when: str) -> int:
-        """Sends that left in the window, counted by when each one was sent.
+        """Telegram messages that left in the window.
 
-        The alert's own `time` is when the rule raised it, which can be hours
-        before a retry sends it. Counting that column would let a backlog all
-        leave at once: every late retry was raised outside the window, so none
-        of them would spend a slot. `sent_at` is stamped when the send is
-        accepted, so the count follows the alerts that left in the last hour.
+        A digest message that carries ten held alerts is one message, so this
+        counts `sends` rows, not the alert rows it stamped. The alert's own
+        `time` is when the rule raised it, which can be hours before a retry
+        sends it; counting that would let a backlog all leave at once, because
+        every late retry was raised outside the window. The send is recorded
+        when the api accepts it, so the count follows what left in the hour.
         """
         row = self.conn.execute(
-            "SELECT COUNT(*) AS n FROM alerts WHERE sent_at>=?", (when,)
+            "SELECT COUNT(*) AS n FROM sends WHERE at>=?", (when,)
         ).fetchone()
         return int(row["n"])
 
