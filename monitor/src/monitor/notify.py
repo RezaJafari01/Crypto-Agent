@@ -104,13 +104,6 @@ class Notifier:
     def redact(self, text: str) -> str:
         if self.token:
             text = text.replace(self.token, "<redacted>")
-        # A proxy error does not name the proxy password today, but the library
-        # prints proxy urls in other errors, and this text is stored and shown.
-        if self.proxy:
-            parts = urlsplit(self.proxy)
-            for secret in (parts.password, parts.username):
-                if secret:
-                    text = text.replace(secret, "<redacted>")
         return text
 
     # -- transport -------------------------------------------------------
