@@ -40,7 +40,7 @@ def proxy_problem(proxy: str) -> str | None:
     missing one names neither the setting nor the fix. So the value is refused
     here, before the request: the send path and check-keys both say what to do.
     """
-    scheme = urlsplit(proxy or "").scheme.lower()
+    scheme = urlsplit(proxy).scheme.lower()
     if not scheme.startswith("socks") or _socks_support():
         return None
     return (

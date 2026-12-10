@@ -1131,8 +1131,7 @@ def cmd_check_keys(cfg: Config) -> int:
          f"TELEGRAM_BOT_TOKEN {'set' if token else 'MISSING'} · "
          f"TELEGRAM_CHAT_ID {'set' if chat else 'MISSING'}")
     # Set does not prove the route works: the telegram line is the one that
-    # tries it. But a value requests cannot use is a FAIL, not a warn, because
-    # it makes every telegram send impossible.
+    # tries it. An unusable value is a FAIL, because it stops every send.
     state = _proxy_state()
     problem = proxy_problem(_env("TELEGRAM_PROXY"))
     line(
@@ -1200,13 +1199,10 @@ def cmd_check_keys(cfg: Config) -> int:
     line("source scan", not hits, "no route names for trading or moving funds" if not hits else f"found: {hits}")
 
     notifier = Notifier(cfg, Store(cfg.db_path))
-    # Named on success too, as the configured route rather than a proof: a dead
-    # proxy raises instead of answering, so a reply means the call did not fail
-    # at the proxy. Any failure is a FAIL, the same as an unusable value: it
-    # shows that delivery cannot work, not only that it is unverified. A reply
-    # still cannot show a proxy that silently let the call go direct.
-    # "no TELEGRAM_PROXY" rather than "direct": requests would still use
-    # HTTPS_PROXY from the environment, and this command does not read that.
+    # Named on success too, as the route that ran, not a proof: a dead proxy
+    # raises instead of answering. "no TELEGRAM_PROXY" rather than "direct",
+    # because requests would still use HTTPS_PROXY, which this command does not
+    # read.
     route = (
         f"through TELEGRAM_PROXY {state}"
         if notifier.proxy
