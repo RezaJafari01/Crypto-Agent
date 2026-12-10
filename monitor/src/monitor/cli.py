@@ -707,6 +707,21 @@ def cmd_status(cfg: Config) -> int:
         hour_ago = iso(parse_iso(utc_now()) - timedelta(hours=1))
         print(f"alerts last hour   {store.delivered_since(hour_ago)} of "
               f"{cfg.thresholds.max_alerts_per_hour} delivered")
+        # A day is the window that matches the retry rules, and counting every
+        # outcome shows a slow failure (many held, many failed) that a single
+        # sent-per-hour figure hides.
+        counts = store.delivery_counts(24)
+        raised = sum(counts.values())
+        if not raised:
+            print("alerts last 24h    none")
+        else:
+            labels = (
+                ("ok", "delivered"), ("failed", "failed"), ("quiet", "held"),
+                ("capped", "capped"), ("unsent", "unsent"),
+                ("superseded", "superseded"), ("pending", "pending"),
+            )
+            tally = " · ".join(f"{counts[key]} {name}" for key, name in labels if counts.get(key))
+            print(f"alerts last 24h    {raised} raised · {tally}")
         pending = store.pending_alerts()
         if pending:
             print(f"held for digest     {len(pending)} (run `monitor digest` to send)")
