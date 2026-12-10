@@ -177,7 +177,7 @@ def _retry_failed(
     if not notifier.configured:
         return 0, 0
     hour_ago = iso(parse_iso(utc_now()) - timedelta(hours=1))
-    room = cfg.thresholds.max_alerts_per_hour - store.delivered_since(hour_ago)
+    room = cfg.thresholds.max_alerts_per_hour - store.sent_since(hour_ago)
     room -= sum(1 for e in events if e.severity == "critical")
     if room <= 0:
         return 0, 0
@@ -760,7 +760,7 @@ def cmd_status(cfg: Config) -> int:
 
         print()
         hour_ago = iso(parse_iso(utc_now()) - timedelta(hours=1))
-        print(f"alerts last hour   {store.delivered_since(hour_ago)} of "
+        print(f"alerts last hour   {store.sent_since(hour_ago)} of "
               f"{cfg.thresholds.max_alerts_per_hour} delivered")
         # A day is the window that matches the retry rules, and counting every
         # outcome shows a slow failure (many held, many failed) that a single

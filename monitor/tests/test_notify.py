@@ -6,6 +6,8 @@ see the exact arguments a real send would make.
 
 from __future__ import annotations
 
+from datetime import timedelta
+
 import pytest
 import requests
 
@@ -13,6 +15,7 @@ import monitor.notify as notify_mod
 from monitor import cli
 from monitor.notify import Notifier, NotifyError
 from monitor.rules import RULE_DEPEG, Event
+from monitor.store import iso, parse_iso, utc_now
 
 PROXY = "http://127.0.0.1:2080"
 SOCKS = "socks5://127.0.0.1:1080"
@@ -383,6 +386,36 @@ def test_a_failed_send_older_than_the_retry_window_waits_for_the_digest(
 
     assert cli._retry_failed(Notifier(cfg, store), store, cfg) == (0, 0)
     assert calls == []
+
+
+def test_the_hourly_cap_counts_a_late_retry_in_the_hour_it_was_sent(
+    cfg, store, monkeypatch
+):
+    """A backlog must not leave at once: a late send spends a slot now.
+
+    The alert was raised five hours ago, so a cap that counted raise times
+    would not see the retry at all and would then send a tenth message on top
+    of it. Counted by send time, the retry fills the hour.
+    """
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:abc")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "42")
+    alert_id = store.record_alert("peg_depeg", "critical", "USDT slipped", "fp:old")
+    store.set_delivery(alert_id, False, "failed")
+    raised = iso(parse_iso(utc_now()) - timedelta(hours=5))
+    with store.conn:
+        store.conn.execute("UPDATE alerts SET time=? WHERE id=?", (raised, alert_id))
+    capture(monkeypatch)
+
+    assert cli._retry_failed(Notifier(cfg, store), store, cfg) == (1, 0)
+    hour_ago = iso(parse_iso(utc_now()) - timedelta(hours=1))
+    assert store.sent_since(hour_ago) == 1
+
+    _fill_hour(cfg, store, keep_free=1)
+    live = Event(
+        rule=RULE_DEPEG, severity="critical", fingerprint="fp:live", message="USDT slipped"
+    )
+
+    assert [d for _, d, _ in Notifier(cfg, store).deliver([live])] == ["capped"]
 
 
 def test_the_hourly_cap_spends_its_slots_on_the_most_severe_alerts(
