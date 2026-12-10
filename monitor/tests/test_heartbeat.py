@@ -17,8 +17,10 @@ import pytest
 import requests
 
 from monitor import cli, heartbeat
+import monitor.notify as notify_mod
 from monitor.fetch.gas import GasRead
 from monitor.fetch.prices import Quote
+from monitor.rules import RULE_DEPEG, Event
 
 PING_URL = "https://hc-ping.com/00000000-0000-0000-0000-000000000000"
 
@@ -244,6 +246,71 @@ def test_a_failure_url_is_used_and_never_doubled(monkeypatch):
     monkeypatch.setenv(heartbeat.ENV_VAR, PING_URL + "/")
     assert heartbeat.ping(failed=True) == ""
     assert seen == [PING_URL + "/fail", PING_URL + "/fail"]
+
+
+# ------------------------------------------- a run whose every send was refused
+def _one_critical_event():
+    return Event(
+        rule=RULE_DEPEG,
+        severity="critical",
+        fingerprint="depeg:USDT:2026-12-10",
+        message="USDT slipped below its peg",
+    )
+
+
+def _sending_state(monkeypatch, cfg):
+    """Telegram configured, and one event for this run to send.
+
+    The reads are stubbed quiet: this test is about the sends alone, and neither
+    the gas read nor the log scan must add a gap of its own.
+    """
+    _quiet_fetches(monkeypatch)
+    monkeypatch.setattr(cli, "fetch_gas_price", lambda _cfg: 5.0)
+    monkeypatch.setattr(cli, "latest_block", lambda _settings: 1_000_000)
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:abc")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "42")
+    monkeypatch.setattr(
+        cli, "evaluate", lambda *args, **kwargs: ([_one_critical_event()], [])
+    )
+
+
+def test_a_run_whose_every_send_failed_pings_fail_and_exits_nonzero(
+    monkeypatch, capsys, cfg
+):
+    """A revoked token must not look like a quiet day until the digest."""
+    pings = _recording_pings(monkeypatch)
+    _sending_state(monkeypatch, cfg)
+    monkeypatch.setattr(
+        notify_mod.requests, "post", _raising(requests.ConnectionError("api down"))
+    )
+
+    assert cli.cmd_once(cfg) == 1
+    out = capsys.readouterr().out
+    assert "ALL 1 telegram send(s) failed this run" in out
+    assert "heartbeat   sent /fail (every telegram send failed)" in out
+    assert pings == [PING_URL + "/fail"]
+
+
+def test_a_delivered_send_leaves_the_run_green(monkeypatch, capsys, cfg):
+    pings = _recording_pings(monkeypatch)
+    _sending_state(monkeypatch, cfg)
+    monkeypatch.setattr(cli.Notifier, "send_text", lambda self, text: None)
+
+    assert cli.cmd_once(cfg) == 0
+    assert pings == [PING_URL]
+    assert "every telegram send failed" not in capsys.readouterr().out
+
+
+def test_an_unconfigured_notifier_is_not_a_failed_send(monkeypatch, capsys, cfg):
+    """No token means "unsent", which is a setting, not a refused delivery."""
+    pings = _recording_pings(monkeypatch)
+    _sending_state(monkeypatch, cfg)
+    monkeypatch.delenv("TELEGRAM_BOT_TOKEN", raising=False)
+    monkeypatch.delenv("TELEGRAM_CHAT_ID", raising=False)
+
+    assert cli.cmd_once(cfg) == 0
+    assert pings == [PING_URL]
+    assert "every telegram send failed" not in capsys.readouterr().out
 
 
 # ------------------------------------------- a run the guard kills at five minutes

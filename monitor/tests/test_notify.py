@@ -307,8 +307,24 @@ def test_the_poll_retry_reports_a_socks_proxy_instead_of_sending(cfg, store, mon
     store.set_delivery(alert_id, False, "failed")
     calls = capture(monkeypatch)
 
-    assert cli._retry_failed(Notifier(cfg, store), store, cfg) == 0
+    # The proxy problem stops the send, so the retry counts as a failed attempt:
+    # a run whose sends all fail this way must go red rather than look quiet.
+    assert cli._retry_failed(Notifier(cfg, store), store, cfg) == (0, 1)
     assert calls == []
+
+
+def test_a_failed_retry_is_counted_so_the_run_can_go_red(cfg, store, monkeypatch):
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:abc")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "42")
+    alert_id = store.record_alert("peg_depeg", "critical", "USDT slipped", "fp:1")
+    store.set_delivery(alert_id, False, "failed")
+
+    def refused(url, **kwargs):
+        raise requests.ConnectionError("api.telegram.org unreachable")
+
+    monkeypatch.setattr(notify_mod.requests, "post", refused)
+
+    assert cli._retry_failed(Notifier(cfg, store), store, cfg) == (0, 1)
 
 
 def test_a_failed_send_is_retried_on_the_next_poll(cfg, store, monkeypatch):
@@ -318,9 +334,9 @@ def test_a_failed_send_is_retried_on_the_next_poll(cfg, store, monkeypatch):
     store.set_delivery(alert_id, False, "failed")
     calls = capture(monkeypatch)
 
-    sent = cli._retry_failed(Notifier(cfg, store), store, cfg)
+    sent, failed = cli._retry_failed(Notifier(cfg, store), store, cfg)
 
-    assert sent == 1
+    assert (sent, failed) == (1, 0)
     row = store.conn.execute(
         "SELECT time, delivered, delivery FROM alerts WHERE id=?", (alert_id,)
     ).fetchone()
@@ -343,7 +359,7 @@ def test_a_retry_does_not_restart_the_rules_cooldown(cfg, store, monkeypatch):
         )
     capture(monkeypatch)
 
-    assert cli._retry_failed(Notifier(cfg, store), store, cfg) == 1
+    assert cli._retry_failed(Notifier(cfg, store), store, cfg) == (1, 0)
 
     state = store.rule_state("peg_depeg")
     assert state["last_fired"] == fired_at
@@ -364,7 +380,7 @@ def test_a_failed_send_older_than_the_retry_window_waits_for_the_digest(
         )
     calls = capture(monkeypatch)
 
-    assert cli._retry_failed(Notifier(cfg, store), store, cfg) == 0
+    assert cli._retry_failed(Notifier(cfg, store), store, cfg) == (0, 0)
     assert calls == []
 
 
@@ -378,7 +394,7 @@ def test_a_full_hour_leaves_no_room_for_the_retry(cfg, store, monkeypatch):
     store.set_delivery(failed_id, False, "failed")
     calls = capture(monkeypatch)
 
-    assert cli._retry_failed(Notifier(cfg, store), store, cfg) == 0
+    assert cli._retry_failed(Notifier(cfg, store), store, cfg) == (0, 0)
     assert calls == []
 
 

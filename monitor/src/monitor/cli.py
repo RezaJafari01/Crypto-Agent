@@ -147,7 +147,7 @@ def _ensure_portfolio_basis(store: Store) -> None:
 RETRY_WITHIN_HOURS = 6.0    # older failures wait for the 08:00 digest
 
 
-def _retry_failed(notifier: Notifier, store: Store, cfg: Config) -> int:
+def _retry_failed(notifier: Notifier, store: Store, cfg: Config) -> tuple[int, int]:
     """One more attempt at the sends that failed in an earlier run.
 
     The digest stays the backstop, so this only reaches six hours back; it keeps
@@ -158,23 +158,28 @@ def _retry_failed(notifier: Notifier, store: Store, cfg: Config) -> int:
 
     The rule's cooldown is left alone: the alert was due when the rule fired, so
     delivering it late must not push the next alert about that rule out again.
+
+    Returns (delivered, failed), so the caller can tell a run whose every send
+    was refused from one that simply had nothing to send.
     """
     if not notifier.configured:
-        return 0
+        return 0, 0
     hour_ago = iso(parse_iso(utc_now()) - timedelta(hours=1))
     room = cfg.thresholds.max_alerts_per_hour - store.delivered_since(hour_ago)
     if room <= 0:
-        return 0
+        return 0, 0
     sent = 0
+    failed = 0
     for row in store.retry_alerts(within_hours=RETRY_WITHIN_HOURS, cap=room):
         try:
             notifier.send_text(f"Late alert — {first_fired(row['time'])}\n{row['message']}")
         except NotifyError as exc:
             print(f"  retry failed  {row['rule']}: {exc}")
+            failed += 1
             continue
         store.set_delivery(int(row["id"]), True, "ok")
         sent += 1
-    return sent
+    return sent, failed
 
 
 def cmd_once(cfg: Config) -> int:
@@ -358,7 +363,7 @@ def cmd_once(cfg: Config) -> int:
         )
 
         notifier = Notifier(cfg, store)
-        retried = _retry_failed(notifier, store, cfg)
+        retried, retries_failed = _retry_failed(notifier, store, cfg)
         results = notifier.deliver(events)
 
         print(f"rules       {len(events)} event(s)")
@@ -374,21 +379,46 @@ def cmd_once(cfg: Config) -> int:
         if retried:
             print(f"retries     {retried} earlier failed send(s) delivered")
 
+        # A send that fails is the one failure the reads cannot show: a revoked
+        # token or a bot the chat blocked still returns every price and balance,
+        # so the run would ping green and the first news of it would be the
+        # digest. Only sends that were tried count: "unsent" and "capped" are a
+        # policy, not a refused delivery, so a machine with no Telegram stays
+        # green.
+        tried = [d for _, d, _ in results if d in ("ok", "failed")]
+        attempts = len(tried) + retried + retries_failed
+        send_failures = tried.count("failed") + retries_failed
+        no_delivery = attempts > 0 and send_failures == attempts
+        if no_delivery:
+            print(
+                f"alerts      ALL {attempts} telegram send(s) failed this run;"
+                " check the token, the chat id and the proxy"
+            )
+
         # Sent last, so a ping means a run got all the way through, and a /fail
-        # ping means it got through without being able to read everything. It is
-        # reported, never raised: the heartbeat service failing is not a reason
-        # for this run to look like it failed.
+        # ping means it got through without being able to read everything, or
+        # without being able to send. It is reported, never raised: the heartbeat
+        # service failing is not a reason for this run to look like it failed.
         gaps = list(dict.fromkeys(gaps))
-        problem = heartbeat.ping(failed=bool(gaps))
+        problem = heartbeat.ping(failed=bool(gaps) or no_delivery)
         if problem:
             print(f"heartbeat   not sent ({problem})")
+        elif no_delivery and gaps:
+            print(
+                f"heartbeat   sent /fail (incomplete: {', '.join(gaps)};"
+                " every telegram send failed)"
+            )
+        elif no_delivery:
+            print("heartbeat   sent /fail (every telegram send failed)")
         elif gaps and heartbeat.heartbeat_url():
             # "incomplete", not "unavailable": a backlog behind the per-poll
             # cap is a gap the scan has not closed yet, and the source was
             # read fine. Saying "unavailable" there is the same kind of
             # overclaim the /fail ping exists to prevent.
             print(f"heartbeat   sent /fail (incomplete: {', '.join(gaps)})")
-        return 0
+        # Non-zero says the same thing to the scheduler and to anyone reading
+        # its mail: this run finished, but no alert could leave it.
+        return 1 if no_delivery else 0
 
 
 def _read_lp(
