@@ -218,8 +218,8 @@ def test_check_keys_fails_on_a_socks_proxy_instead_of_confirming(cfg, monkeypatc
 
     out = capsys.readouterr().out
     assert "FAIL  proxy" in out
-    assert "read-only check FAILED: proxy" in out
-    assert "read-only confirmed" not in out
+    assert "check FAILED — telegram delivery: proxy" in out
+    assert "confirmed" not in out
 
 
 def test_check_keys_fails_when_the_proxy_rejects_get_me(cfg, monkeypatch, capsys):
@@ -239,8 +239,59 @@ def test_check_keys_fails_when_the_proxy_rejects_get_me(cfg, monkeypatch, capsys
     out = capsys.readouterr().out
     assert "FAIL  telegram" in out
     assert "through TELEGRAM_PROXY" in out
-    assert "read-only check FAILED: telegram" in out
-    assert "read-only confirmed" not in out
+    assert "check FAILED — telegram delivery: telegram" in out
+    assert "confirmed" not in out
+
+
+class _Reply:
+    status_code = 200
+
+    def __init__(self, body):
+        self.body = body
+
+    def json(self):
+        return self.body
+
+
+def test_check_keys_fails_on_a_chat_id_that_does_not_resolve(cfg, monkeypatch, capsys):
+    """getMe never reads TELEGRAM_CHAT_ID, so a wrong one would pass without this."""
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:abc")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "42")
+    cfg.path.write_text("base_currency: USD\n", encoding="utf-8")
+
+    def fake_post(url, **kwargs):
+        if url.endswith("/getMe"):
+            return _Reply({"ok": True, "result": {"username": "bot"}})
+        return _Reply({"ok": False, "description": "Bad Request: chat not found"})
+
+    monkeypatch.setattr(notify_mod.requests, "post", fake_post)
+
+    assert cli.cmd_check_keys(cfg) == 1
+
+    out = capsys.readouterr().out
+    assert "ok    telegram" in out
+    assert "FAIL  chat" in out
+    assert "check FAILED — telegram delivery: chat" in out
+
+
+def test_check_keys_confirms_a_token_and_a_chat(cfg, monkeypatch, capsys):
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:abc")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "42")
+    cfg.path.write_text("base_currency: USD\n", encoding="utf-8")
+
+    def fake_post(url, **kwargs):
+        if url.endswith("/getMe"):
+            return _Reply({"ok": True, "result": {"username": "bot"}})
+        return _Reply({"ok": True, "result": {"title": "My chat"}})
+
+    monkeypatch.setattr(notify_mod.requests, "post", fake_post)
+
+    assert cli.cmd_check_keys(cfg) == 0
+
+    out = capsys.readouterr().out
+    assert "ok    chat" in out
+    assert "My chat 42 reachable" in out
+    assert "read-only confirmed and telegram delivery reached" in out
 
 
 def test_the_poll_retry_reports_a_socks_proxy_instead_of_sending(cfg, store, monkeypatch):
