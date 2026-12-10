@@ -39,7 +39,8 @@ CREATE TABLE IF NOT EXISTS alerts (
     message     TEXT NOT NULL,
     fingerprint TEXT NOT NULL,
     delivered   INTEGER NOT NULL DEFAULT 0,
-    delivery    TEXT                     -- ok | failed | capped | quiet | unsent | superseded
+    delivery    TEXT,                    -- ok | failed | capped | quiet | unsent | superseded
+    sent_at     TEXT                     -- when the send was accepted, NULL if never sent
 );
 
 CREATE TABLE IF NOT EXISTS rule_state (
@@ -52,6 +53,10 @@ CREATE INDEX IF NOT EXISTS idx_snapshots_key_time ON snapshots (key, time);
 CREATE INDEX IF NOT EXISTS idx_alerts_time ON alerts (time);
 CREATE INDEX IF NOT EXISTS idx_alerts_fingerprint ON alerts (fingerprint);
 """
+
+# Bumped by each one-shot fix in Store._migrate. `PRAGMA user_version` holds it,
+# so an open database runs only the steps it has not had yet.
+SCHEMA_VERSION = 2
 
 
 def utc_now() -> str:
@@ -88,15 +93,28 @@ class Store:
         Kept out of every open: `PRAGMA user_version` records what has run, so a
         fresh or already-migrated database writes nothing here.
         """
-        if self.conn.execute("PRAGMA user_version").fetchone()[0] >= 1:
-            return
-        # Position sources now name their pool (`lp:<pool>:<token_id>`). Rows from
-        # the older `lp:<token_id>` naming are unreachable and only inflate the
-        # count; the pattern spares every row this version writes.
-        self.conn.execute(
-            "DELETE FROM snapshots WHERE source LIKE 'lp:%' AND source NOT LIKE 'lp:0x%:%'"
-        )
-        self.conn.execute("PRAGMA user_version=1")
+        version = self.conn.execute("PRAGMA user_version").fetchone()[0]
+        if version < 1:
+            # Position sources now name their pool (`lp:<pool>:<token_id>`). Rows
+            # from the older `lp:<token_id>` naming are unreachable and only
+            # inflate the count; the pattern spares every row this version writes.
+            self.conn.execute(
+                "DELETE FROM snapshots WHERE source LIKE 'lp:%'"
+                " AND source NOT LIKE 'lp:0x%:%'"
+            )
+            version = 1
+        if version < 2:
+            # The hourly cap counts sends by when they left, so the row needs the
+            # time it was sent as well as the time it was raised. An older send
+            # has no such record; the raise time is the only time it has.
+            columns = {row["name"] for row in self.conn.execute("PRAGMA table_info(alerts)")}
+            if "sent_at" not in columns:
+                self.conn.execute("ALTER TABLE alerts ADD COLUMN sent_at TEXT")
+            self.conn.execute(
+                "UPDATE alerts SET sent_at=time WHERE delivered=1 AND sent_at IS NULL"
+            )
+            version = SCHEMA_VERSION
+        self.conn.execute(f"PRAGMA user_version={version}")
 
     # -- snapshots -------------------------------------------------------
     def record_snapshot(
@@ -216,9 +234,14 @@ class Store:
         return int(cur.lastrowid)
 
     def set_delivery(self, alert_id: int, delivered: bool, delivery: str) -> None:
+        """Record what happened to one alert, and stamp the send time if it went.
+
+        `sent_at` is the time the send was accepted, not the time the rule fired.
+        A send that was not accepted leaves it NULL: it never occupied a slot.
+        """
         self.conn.execute(
-            "UPDATE alerts SET delivered=?, delivery=? WHERE id=?",
-            (1 if delivered else 0, delivery, alert_id),
+            "UPDATE alerts SET delivered=?, delivery=?, sent_at=? WHERE id=?",
+            (1 if delivered else 0, delivery, utc_now() if delivered else None, alert_id),
         )
         self.conn.commit()
 
@@ -229,9 +252,17 @@ class Store:
             )
         )
 
-    def delivered_since(self, when: str) -> int:
+    def sent_since(self, when: str) -> int:
+        """Sends that left in the window, counted by when each one was sent.
+
+        The alert's own `time` is when the rule raised it, which can be hours
+        before a retry sends it. Counting that column would let a backlog all
+        leave at once: every late retry was raised outside the window, so none
+        of them would spend a slot. `sent_at` is stamped when the send is
+        accepted, so the count follows the real traffic of the last hour.
+        """
         row = self.conn.execute(
-            "SELECT COUNT(*) AS n FROM alerts WHERE time>=? AND delivered=1", (when,)
+            "SELECT COUNT(*) AS n FROM alerts WHERE sent_at>=?", (when,)
         ).fetchone()
         return int(row["n"])
 

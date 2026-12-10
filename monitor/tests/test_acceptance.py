@@ -24,7 +24,7 @@ from monitor.fetch.poolstats import PoolStats, PoolStatsError
 from monitor.fetch.prices import PriceFetchError, Quote
 from monitor.notify import Notifier
 from monitor.rules import RULE_DEPEG, Event, evaluate
-from monitor.store import Store, iso, parse_iso, utc_now
+from monitor.store import SCHEMA_VERSION, Store, iso, parse_iso, utc_now
 
 
 @pytest.fixture
@@ -102,7 +102,7 @@ def test_hourly_cap_holds_the_overflow(sender, cfg, store):
 
     assert len(sender) == 10
     assert [delivery for _, delivery, _ in results].count("capped") == 2
-    assert store.delivered_since("1970-01-01T00:00:00Z") == 10
+    assert store.sent_since("1970-01-01T00:00:00Z") == 10
 
 
 # -------------------------------------------------- quiet hours / immediacy
@@ -402,7 +402,7 @@ def test_a_database_from_before_pool_named_sources_is_migrated_once(cfg):
     with Store(cfg.db_path) as store:
         assert store.snapshot_count("lp:5392016") == 0, "the old naming is dropped"
         assert store.snapshot_count(f"lp:{POOL}:7") == 1, "current rows are kept"
-        assert store.conn.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert store.conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
 
 
 def test_status_prints_only_sources_that_name_a_position(cfg, capsys):

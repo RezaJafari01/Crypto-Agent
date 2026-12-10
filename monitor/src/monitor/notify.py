@@ -178,7 +178,9 @@ class Notifier:
         return now >= start or now < end
 
     def _hour_count(self) -> int:
-        return self.store.delivered_since(iso(parse_iso(utc_now()) - timedelta(hours=1)))
+        # By send time, not raise time: a late retry spends a slot in the hour
+        # it actually leaves, so a backlog cannot all go out at once.
+        return self.store.sent_since(iso(parse_iso(utc_now()) - timedelta(hours=1)))
 
     def deliver(self, events: list[Event]) -> list[tuple[Event, str, str]]:
         """Send events. Returns (event, delivery, note) per event.
