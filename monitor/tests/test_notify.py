@@ -434,6 +434,25 @@ def test_the_retry_leaves_the_last_slot_to_a_live_critical_alert(cfg, store, mon
     assert [d for _, d, _ in Notifier(cfg, store).deliver([critical])] == ["ok"]
 
 
+def test_a_dead_route_stops_the_retry_after_a_few_tries(cfg, store, monkeypatch):
+    """Each try can wait 15 seconds, and the cron window is five minutes."""
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:abc")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "42")
+    for n in range(5):
+        alert_id = store.record_alert("peg_depeg", "critical", f"slip {n}", f"fp:{n}")
+        store.set_delivery(alert_id, False, "failed")
+    tries = []
+
+    def refused(url, **kwargs):
+        tries.append(kwargs)
+        raise requests.ConnectionError("api.telegram.org unreachable")
+
+    monkeypatch.setattr(notify_mod.requests, "post", refused)
+
+    assert cli._retry_failed(Notifier(cfg, store), store, cfg) == (0, cli.MAX_RETRY_FAILURES)
+    assert len(tries) == cli.MAX_RETRY_FAILURES
+
+
 def test_the_retry_sends_the_worst_failure_first(cfg, store, monkeypatch):
     """One slot, two failed rows: the newer critical one must be the one sent."""
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:abc")

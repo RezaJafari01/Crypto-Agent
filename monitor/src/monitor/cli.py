@@ -6,6 +6,7 @@ import argparse
 import importlib.util
 import re
 import sys
+from collections.abc import Sequence
 from datetime import timedelta
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -146,10 +147,13 @@ def _ensure_portfolio_basis(store: Store) -> None:
 
 # ---------------------------------------------------------------- once
 RETRY_WITHIN_HOURS = 6.0    # older failures wait for the 08:00 digest
+# A route that is down must not spend the run's five minutes on 15-second
+# timeouts, so the retry stops after this many refused sends.
+MAX_RETRY_FAILURES = 3
 
 
 def _retry_failed(
-    notifier: Notifier, store: Store, cfg: Config, events: list[Event] | None = None
+    notifier: Notifier, store: Store, cfg: Config, events: Sequence[Event] = ()
 ) -> tuple[int, int]:
     """One more attempt at the sends that failed in an earlier run.
 
@@ -162,7 +166,7 @@ def _retry_failed(
     A late alert does not get the slot a live one needs. deliver() puts the
     worst event first, but it runs after this, so a slot spent here is already
     gone. One slot is therefore held back for each critical event this run
-    raised, and an old digest-tier failure waits for the digest instead.
+    raised, and an old digest-tier failure waits for a later poll instead.
 
     The rule's cooldown is left alone: the alert was due when the rule fired, so
     delivering it late must not push the next alert about that rule out again.
@@ -174,8 +178,7 @@ def _retry_failed(
         return 0, 0
     hour_ago = iso(parse_iso(utc_now()) - timedelta(hours=1))
     room = cfg.thresholds.max_alerts_per_hour - store.delivered_since(hour_ago)
-    held_back = sum(1 for e in (events or []) if e.severity == "critical")
-    room -= min(held_back, max(room, 0))
+    room -= sum(1 for e in events if e.severity == "critical")
     if room <= 0:
         return 0, 0
     # All the eligible rows are read, not just the first `room` of them: the
@@ -195,6 +198,9 @@ def _retry_failed(
         except NotifyError as exc:
             print(f"  retry failed  {row['rule']}: {exc}")
             failed += 1
+            if failed >= MAX_RETRY_FAILURES:
+                print(f"  retries stopped after {failed} failed send(s); the rest wait")
+                break
             continue
         store.set_delivery(int(row["id"]), True, "ok")
         sent += 1
