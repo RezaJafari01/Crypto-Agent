@@ -375,6 +375,18 @@ def test_a_full_hour_leaves_no_room_for_the_retry(cfg, store, monkeypatch):
     assert calls == []
 
 
+def test_status_counts_delivery_over_the_last_day(cfg, store, capsys):
+    sent = store.record_alert("gas_spike", "warn", "gas up", "fp:sent")
+    store.set_delivery(sent, True, "ok")
+    held = store.record_alert("gas_spike", "warn", "gas up", "fp:held")
+    store.set_delivery(held, False, "quiet")
+
+    assert cli.cmd_status(cfg) == 0
+
+    out = capsys.readouterr().out
+    assert "alerts last 24h    2 raised · 1 delivered · 1 held" in out
+
+
 def test_status_names_the_proxy_without_its_credentials(cfg, capsys, monkeypatch):
     monkeypatch.setenv("TELEGRAM_PROXY", "http://bob:hunter2@127.0.0.1:2080")
     assert cli.cmd_status(cfg) == 0

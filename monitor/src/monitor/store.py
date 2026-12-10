@@ -235,6 +235,16 @@ class Store:
         ).fetchone()
         return int(row["n"])
 
+    def delivery_counts(self, hours: float = 24) -> dict[str, int]:
+        """Alerts raised in the window, counted by what happened to each one."""
+        cutoff = iso(parse_iso(utc_now()) - timedelta(hours=hours))
+        rows = self.conn.execute(
+            "SELECT COALESCE(delivery, 'pending') AS state, COUNT(*) AS n"
+            " FROM alerts WHERE time>=? GROUP BY state",
+            (cutoff,),
+        )
+        return {row["state"]: int(row["n"]) for row in rows}
+
     def pending_alerts(self) -> list[sqlite3.Row]:
         """Held for the digest: quiet-hours and over-cap alerts that were never sent."""
         return list(
