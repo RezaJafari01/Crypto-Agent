@@ -23,9 +23,11 @@ runner back. Secrets live in `.env`, which is gitignored.
 Alerts go to one Telegram chat. `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` in
 `.env` point at it, and `monitor test-alert` proves delivery. Where
 api.telegram.org is not reachable directly, `TELEGRAM_PROXY` in the same file
-sends the Telegram calls through a local http proxy and leaves price, rpc and
-heartbeat traffic alone. `monitor status` prints that setting, and
-`monitor check-keys` names the route its `getMe` call took. An empty value does
+sends the Telegram calls through a local proxy and leaves price, rpc and
+heartbeat traffic alone. An http proxy works as it comes; a socks one needs the
+PySocks package, and is refused with a message naming the setting when that is
+missing. `monitor status` prints that setting, and `monitor check-keys` names the
+route its `getMe` call took, and fails on an unusable value. An empty value does
 not mean a direct route: `requests` also reads `HTTPS_PROXY`, `HTTP_PROXY` and
 `ALL_PROXY` from the environment.
 
