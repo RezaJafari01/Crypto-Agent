@@ -107,6 +107,34 @@ def test_dead_proxy_error_does_not_leak_the_token(cfg, store, monkeypatch):
     assert "ProxyError" in message
 
 
+@pytest.mark.parametrize(
+    "value",
+    ["127.0.0.1:2080", "htp://127.0.0.1:2080", "http://", "ftp://127.0.0.1:21"],
+)
+def test_a_proxy_value_requests_cannot_use_is_named_at_the_setting(
+    cfg, store, monkeypatch, value
+):
+    """A typo must be reported where it is set, not as a requests error."""
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:abc")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "42")
+    monkeypatch.setenv("TELEGRAM_PROXY", value)
+    calls = capture(monkeypatch)
+
+    with pytest.raises(NotifyError) as refused:
+        Notifier(cfg, store).send_text("hello")
+
+    assert "TELEGRAM_PROXY" in str(refused.value)
+    assert "http://127.0.0.1:2080" in str(refused.value)
+    assert calls == []
+
+
+def test_the_usable_proxy_schemes_pass(monkeypatch):
+    monkeypatch.setattr(notify_mod, "_socks_support", lambda: True)
+    for value in (PROXY, "https://127.0.0.1:8443", SOCKS, "socks4://127.0.0.1:1080"):
+        assert notify_mod.proxy_problem(value) is None
+    assert notify_mod.proxy_problem("") is None
+
+
 def test_a_socks_proxy_is_refused_when_pysocks_is_missing(cfg, store, monkeypatch):
     """requests' own error for this names neither TELEGRAM_PROXY nor the fix."""
     socks_setup(monkeypatch, pysocks=False)
@@ -252,6 +280,10 @@ def test_status_names_the_proxy_without_its_credentials(cfg, capsys, monkeypatch
     assert "TELEGRAM_PROXY http://127.0.0.1:2080 (credentials set, not shown)" in out
     assert "hunter2" not in out
     assert "bob" not in out
+
+    monkeypatch.setenv("TELEGRAM_PROXY", "127.0.0.1:2080")
+    assert cli.cmd_status(cfg) == 0
+    assert "TELEGRAM_PROXY set, but unreadable" in capsys.readouterr().out
 
     monkeypatch.delenv("TELEGRAM_PROXY")
     assert cli.cmd_status(cfg) == 0

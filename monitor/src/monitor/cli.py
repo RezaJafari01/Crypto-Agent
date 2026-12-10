@@ -960,7 +960,9 @@ def _proxy_state() -> str:
         return "not set"
     try:
         parts = urlsplit(raw)
-        where = f"{parts.scheme}://{parts.hostname or '?'}"
+        if not parts.scheme or not parts.hostname:
+            return "set, but unreadable"
+        where = f"{parts.scheme}://{parts.hostname}"
         if parts.port:
             where += f":{parts.port}"
     except ValueError:

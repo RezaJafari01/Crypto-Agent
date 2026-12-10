@@ -33,21 +33,45 @@ def _socks_support() -> bool:
     return importlib.util.find_spec("socks") is not None
 
 
+PROXY_SCHEMES = ("http", "https", "socks4", "socks4a", "socks5", "socks5h")
+
+
 def proxy_problem(proxy: str) -> str | None:
     """Why this TELEGRAM_PROXY value cannot work here, or None when it can.
 
-    requests reads a socks:// value only with PySocks, and its own error for a
-    missing one names neither the setting nor the fix. So the value is refused
-    here, before the request: the send path and check-keys both say what to do.
+    requests reads a socks:// value only with PySocks, and its errors name
+    neither the setting nor the fix. So the value is checked here, before the
+    request: an unusable one is reported at the setting that holds it. The value
+    is never echoed, because it can carry a proxy password.
     """
-    scheme = urlsplit(proxy).scheme.lower()
-    if not scheme.startswith("socks") or _socks_support():
+    try:
+        parts = urlsplit(proxy) if proxy else None
+    except ValueError:
+        return (
+            "TELEGRAM_PROXY cannot be read as a url. Write it as"
+            " http://127.0.0.1:2080"
+        )
+    scheme = parts.scheme.lower() if parts else ""
+    if not parts:
         return None
-    return (
-        f"TELEGRAM_PROXY is {scheme}, and a socks proxy needs the PySocks"
-        " package, which is not installed. Set TELEGRAM_PROXY to an http proxy"
-        " such as http://127.0.0.1:2080, or install PySocks"
-    )
+    if scheme not in PROXY_SCHEMES:
+        found = f"{scheme}://" if scheme else "no scheme"
+        return (
+            f"TELEGRAM_PROXY has {found}, which requests cannot send through."
+            " Write it as http://127.0.0.1:2080, or socks5://127.0.0.1:1080"
+            " for a socks proxy"
+        )
+    if not parts.hostname:
+        return (
+            "TELEGRAM_PROXY has no host. Write it as http://127.0.0.1:2080"
+        )
+    if scheme.startswith("socks") and not _socks_support():
+        return (
+            f"TELEGRAM_PROXY is {scheme}, and a socks proxy needs the PySocks"
+            " package, which is not installed. Set TELEGRAM_PROXY to an http proxy"
+            " such as http://127.0.0.1:2080, or install PySocks"
+        )
+    return None
 
 
 class Notifier:
