@@ -12,7 +12,9 @@ see it exactly as they would in `monitor once`.
 
 from __future__ import annotations
 
+import sqlite3
 from datetime import timedelta
+from pathlib import Path
 
 import pytest
 
@@ -402,6 +404,59 @@ def test_a_database_from_before_pool_named_sources_is_migrated_once(cfg):
     with Store(cfg.db_path) as store:
         assert store.snapshot_count("lp:5392016") == 0, "the old naming is dropped"
         assert store.snapshot_count(f"lp:{POOL}:7") == 1, "current rows are kept"
+        assert store.conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
+
+
+def test_a_database_several_versions_behind_runs_every_migration_step(cfg):
+    """A jump from version 0 must run both steps, not stop after the first.
+
+    Each step writes its own number, so the next one still finds the database
+    behind it. Built by hand, because Store would create `sent_at` itself and
+    hide whether the second step ran.
+    """
+    now = utc_now()
+    raised = iso(parse_iso(now) - timedelta(hours=3))
+    Path(cfg.db_path).parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(cfg.db_path)
+    conn.executescript(
+        """
+        CREATE TABLE snapshots (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, time TEXT NOT NULL,
+            source TEXT NOT NULL, key TEXT NOT NULL, value REAL NOT NULL,
+            unit TEXT NOT NULL, recorded_at TEXT NOT NULL,
+            UNIQUE (source, key, time)
+        );
+        CREATE TABLE alerts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, time TEXT NOT NULL,
+            rule TEXT NOT NULL, severity TEXT NOT NULL, message TEXT NOT NULL,
+            fingerprint TEXT NOT NULL, delivered INTEGER NOT NULL DEFAULT 0,
+            delivery TEXT
+        );
+        """
+    )
+    conn.execute(
+        "INSERT INTO snapshots (time, source, key, value, unit, recorded_at)"
+        " VALUES (?, 'lp:5392016', 'tick', 100, 'TICK', ?)",
+        (now, now),
+    )
+    conn.execute(
+        "INSERT INTO alerts"
+        " (time, rule, severity, message, fingerprint, delivered, delivery)"
+        " VALUES (?, 'peg_depeg', 'critical', 'USDT slipped', 'fp:old', 1, 'ok')",
+        (raised,),
+    )
+    conn.commit()
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 0
+    conn.close()
+
+    with Store(cfg.db_path) as store:
+        assert store.snapshot_count("lp:5392016") == 0, "step 1 ran"
+        columns = {row["name"] for row in store.conn.execute("PRAGMA table_info(alerts)")}
+        assert "sent_at" in columns, "step 2 ran"
+        sent_at = store.conn.execute(
+            "SELECT sent_at FROM alerts WHERE fingerprint='fp:old'"
+        ).fetchone()["sent_at"]
+        assert sent_at == raised, "step 2 backfilled the raise time"
         assert store.conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
 
 
