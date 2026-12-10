@@ -410,6 +410,66 @@ def test_the_hourly_cap_spends_its_slots_on_the_most_severe_alerts(
     assert all(text.startswith("high ") for text in sent)
 
 
+def _fill_hour(cfg, store, keep_free: int) -> None:
+    """Deliver enough alerts that only `keep_free` slots are left this hour."""
+    for n in range(cfg.thresholds.max_alerts_per_hour - keep_free):
+        ok_id = store.record_alert("gas_spike", "warn", "gas up", f"fp:ok:{n}")
+        store.set_delivery(ok_id, True, "ok")
+
+
+def test_the_retry_leaves_the_last_slot_to_a_live_critical_alert(cfg, store, monkeypatch):
+    """The retry runs first, so an old digest-tier failure must not take this slot."""
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:abc")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "42")
+    _fill_hour(cfg, store, keep_free=1)
+    old_id = store.record_alert("gas_cost_share", "digest", "gas is cheap", "fp:old")
+    store.set_delivery(old_id, False, "failed")
+    critical = Event(
+        rule=RULE_DEPEG, severity="critical", fingerprint="fp:depeg", message="USDT slipped"
+    )
+    calls = capture(monkeypatch)
+
+    assert cli._retry_failed(Notifier(cfg, store), store, cfg, [critical]) == (0, 0)
+    assert calls == []
+    assert [d for _, d, _ in Notifier(cfg, store).deliver([critical])] == ["ok"]
+
+
+def test_the_retry_sends_the_worst_failure_first(cfg, store, monkeypatch):
+    """One slot, two failed rows: the newer critical one must be the one sent."""
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:abc")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "42")
+    _fill_hour(cfg, store, keep_free=1)
+    old = store.record_alert("gas_cost_share", "digest", "gas is cheap", "fp:old")
+    store.set_delivery(old, False, "failed")
+    recent = store.record_alert("peg_depeg", "critical", "USDT slipped", "fp:new")
+    store.set_delivery(recent, False, "failed")
+    calls = capture(monkeypatch)
+
+    assert cli._retry_failed(Notifier(cfg, store), store, cfg) == (1, 0)
+
+    assert len(calls) == 1
+    assert "USDT slipped" in calls[0]["json"]["text"]
+    assert "gas is cheap" not in calls[0]["json"]["text"]
+
+
+def test_a_run_without_a_critical_event_lets_the_retry_use_the_last_slot(
+    cfg, store, monkeypatch
+):
+    """The held-back slot is for critical alerts only, not for every run."""
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:abc")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "42")
+    _fill_hour(cfg, store, keep_free=1)
+    old_id = store.record_alert("gas_cost_share", "digest", "gas is cheap", "fp:old")
+    store.set_delivery(old_id, False, "failed")
+    warn = Event(
+        rule=RULE_DEPEG, severity="warn", fingerprint="fp:warn", message="USDT off peg"
+    )
+    calls = capture(monkeypatch)
+
+    assert cli._retry_failed(Notifier(cfg, store), store, cfg, [warn]) == (1, 0)
+    assert len(calls) == 1
+
+
 def test_a_full_hour_leaves_no_room_for_the_retry(cfg, store, monkeypatch):
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:abc")
     monkeypatch.setenv("TELEGRAM_CHAT_ID", "42")
