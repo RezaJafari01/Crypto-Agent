@@ -8,6 +8,8 @@ A plain ping would only prove the scheduler is alive: a run whose every fetch
 failed still finishes, so it would report all well while the digest had nothing
 fresh in it. A run that ends with a read unavailable pings the check's /fail URL
 instead, so the service goes red for the same reason the run's output gives.
+The same happens when a run tried to send an alert and every send was refused:
+a dead token or a blocked bot reads nothing wrong, only the send is lost.
 
 A run can also be killed before it reaches the ping at all: the crontab gives it
 five minutes and TERM if it overruns. Silence there would only turn the check red
