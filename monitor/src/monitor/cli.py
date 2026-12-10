@@ -44,8 +44,9 @@ from .fetch.yields import (
     stored_reads,
     stored_tbill,
 )
-from .notify import Notifier, NotifyError, proxy_problem
+from .notify import SEVERITY_RANK, Notifier, NotifyError, proxy_problem
 from .rules import (
+    Event,
     RULE_BALANCE,
     RULE_DEPEG,
     RULE_PORTFOLIO,
@@ -147,7 +148,9 @@ def _ensure_portfolio_basis(store: Store) -> None:
 RETRY_WITHIN_HOURS = 6.0    # older failures wait for the 08:00 digest
 
 
-def _retry_failed(notifier: Notifier, store: Store, cfg: Config) -> tuple[int, int]:
+def _retry_failed(
+    notifier: Notifier, store: Store, cfg: Config, events: list[Event] | None = None
+) -> tuple[int, int]:
     """One more attempt at the sends that failed in an earlier run.
 
     The digest stays the backstop, so this only reaches six hours back; it keeps
@@ -155,6 +158,11 @@ def _retry_failed(notifier: Notifier, store: Store, cfg: Config) -> tuple[int, i
     run's own sends, so a message that just failed is not tried twice within the
     same minute, and it spends only the hour's remaining headroom, so the alert
     cap still means what it says.
+
+    A late alert does not get the slot a live one needs. deliver() puts the
+    worst event first, but it runs after this, so a slot spent here is already
+    gone. One slot is therefore held back for each critical event this run
+    raised, and an old digest-tier failure waits for the digest instead.
 
     The rule's cooldown is left alone: the alert was due when the rule fired, so
     delivering it late must not push the next alert about that rule out again.
@@ -166,11 +174,22 @@ def _retry_failed(notifier: Notifier, store: Store, cfg: Config) -> tuple[int, i
         return 0, 0
     hour_ago = iso(parse_iso(utc_now()) - timedelta(hours=1))
     room = cfg.thresholds.max_alerts_per_hour - store.delivered_since(hour_ago)
+    held_back = sum(1 for e in (events or []) if e.severity == "critical")
+    room -= min(held_back, max(room, 0))
     if room <= 0:
         return 0, 0
+    # All the eligible rows are read, not just the first `room` of them: the
+    # query is oldest-first, so trimming there could drop a critical failure in
+    # favour of a digest-tier one. Sorted is stable, so within one tier the
+    # oldest still goes first. The loop spends no more than `room` slots, and a
+    # send that fails does not use one up.
+    rows = store.retry_alerts(within_hours=RETRY_WITHIN_HOURS, cap=None)
+    rows.sort(key=lambda row: SEVERITY_RANK.get(row["severity"], len(SEVERITY_RANK)))
     sent = 0
     failed = 0
-    for row in store.retry_alerts(within_hours=RETRY_WITHIN_HOURS, cap=room):
+    for row in rows:
+        if sent >= room:
+            break
         try:
             notifier.send_text(f"Late alert — {first_fired(row['time'])}\n{row['message']}")
         except NotifyError as exc:
@@ -363,7 +382,7 @@ def cmd_once(cfg: Config) -> int:
         )
 
         notifier = Notifier(cfg, store)
-        retried, retries_failed = _retry_failed(notifier, store, cfg)
+        retried, retries_failed = _retry_failed(notifier, store, cfg, events)
         results = notifier.deliver(events)
 
         print(f"rules       {len(events)} event(s)")
