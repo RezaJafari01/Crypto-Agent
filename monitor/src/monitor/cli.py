@@ -1202,7 +1202,9 @@ def cmd_check_keys(cfg: Config) -> int:
     notifier = Notifier(cfg, Store(cfg.db_path))
     # Named on success too, as the configured route rather than a proof: a dead
     # proxy raises instead of answering, so a reply means the call did not fail
-    # at the proxy. It cannot show a proxy that silently let the call go direct.
+    # at the proxy. Any failure is a FAIL, the same as an unusable value: it
+    # shows that delivery cannot work, not only that it is unverified. A reply
+    # still cannot show a proxy that silently let the call go direct.
     # "no TELEGRAM_PROXY" rather than "direct": requests would still use
     # HTTPS_PROXY from the environment, and this command does not read that.
     route = (
@@ -1217,7 +1219,7 @@ def cmd_check_keys(cfg: Config) -> int:
             me = notifier.get_me()
             line("telegram", True, f"@{me['result'].get('username')} reachable {route}")
         except NotifyError as exc:
-            line("telegram", None, f"not reachable {route} — {exc}")
+            line("telegram", False, f"not reachable {route} — {exc}")
     else:
         line("telegram", None, "token not set, delivery unverified")
 

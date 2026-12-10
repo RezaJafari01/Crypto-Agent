@@ -143,6 +143,27 @@ def test_check_keys_fails_on_a_socks_proxy_instead_of_confirming(cfg, monkeypatc
     assert "read-only confirmed" not in out
 
 
+def test_check_keys_fails_when_the_proxy_rejects_get_me(cfg, monkeypatch, capsys):
+    """A dead proxy is not an unverified route: no alert can leave through it."""
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:abc")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "42")
+    monkeypatch.setenv("TELEGRAM_PROXY", PROXY)
+    cfg.path.write_text("base_currency: USD\n", encoding="utf-8")
+
+    def dead_proxy(url, **kwargs):
+        raise requests.exceptions.ProxyError("Unable to connect to proxy")
+
+    monkeypatch.setattr(notify_mod.requests, "post", dead_proxy)
+
+    assert cli.cmd_check_keys(cfg) == 1
+
+    out = capsys.readouterr().out
+    assert "FAIL  telegram" in out
+    assert "through TELEGRAM_PROXY" in out
+    assert "read-only check FAILED: telegram" in out
+    assert "read-only confirmed" not in out
+
+
 def test_the_poll_retry_reports_a_socks_proxy_instead_of_sending(cfg, store, monkeypatch):
     socks_setup(monkeypatch, pysocks=False)
     alert_id = store.record_alert("peg_depeg", "critical", "USDT slipped", "fp:1")
