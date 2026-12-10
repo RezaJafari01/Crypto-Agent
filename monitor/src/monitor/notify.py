@@ -35,6 +35,11 @@ def _socks_support() -> bool:
 
 PROXY_SCHEMES = ("http", "https", "socks4", "socks4a", "socks5", "socks5h")
 
+# What the hour's slots are spent on first. A digest-tier note can wait for the
+# digest, a critical alert cannot, so the cap must never spend its last slot on
+# the first of the two just because a rule listed it first.
+SEVERITY_RANK = {"critical": 0, "warn": 1, "digest": 2}
+
 
 def proxy_problem(proxy: str) -> str | None:
     """Why this TELEGRAM_PROXY value cannot work here, or None when it can.
@@ -176,12 +181,20 @@ class Notifier:
         return self.store.delivered_since(iso(parse_iso(utc_now()) - timedelta(hours=1)))
 
     def deliver(self, events: list[Event]) -> list[tuple[Event, str, str]]:
-        """Send events. Returns (event, delivery, note) per event."""
+        """Send events. Returns (event, delivery, note) per event.
+
+        The list is sorted by severity before the cap is checked, because each
+        send raises the hour's count for the next one. Sorted is stable, so
+        events of one tier keep the order the rules produced.
+        """
         results: list[tuple[Event, str, str]] = []
         cap = self.cfg.thresholds.max_alerts_per_hour
         quiet = self.in_quiet_hours()
 
-        for event in events:
+        for event in sorted(
+            events,
+            key=lambda e: SEVERITY_RANK.get(e.severity, len(SEVERITY_RANK)),
+        ):
             alert_id = self.store.record_alert(
                 event.rule, event.severity, event.message, event.fingerprint
             )

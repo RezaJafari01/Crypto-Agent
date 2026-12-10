@@ -12,6 +12,7 @@ import requests
 import monitor.notify as notify_mod
 from monitor import cli
 from monitor.notify import Notifier, NotifyError
+from monitor.rules import RULE_DEPEG, Event
 
 PROXY = "http://127.0.0.1:2080"
 SOCKS = "socks5://127.0.0.1:1080"
@@ -382,6 +383,31 @@ def test_a_failed_send_older_than_the_retry_window_waits_for_the_digest(
 
     assert cli._retry_failed(Notifier(cfg, store), store, cfg) == (0, 0)
     assert calls == []
+
+
+def test_the_hourly_cap_spends_its_slots_on_the_most_severe_alerts(
+    cfg, store, monkeypatch
+):
+    """A digest note must not take the last slot a critical alert needed."""
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:abc")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "42")
+    calls = capture(monkeypatch)
+    low = [
+        Event(rule=RULE_DEPEG, severity="digest", fingerprint=f"low:{i}", message=f"low {i}")
+        for i in range(2)
+    ]
+    high = [
+        Event(rule=RULE_DEPEG, severity="critical", fingerprint=f"high:{i}", message=f"high {i}")
+        for i in range(cfg.thresholds.max_alerts_per_hour)
+    ]
+
+    results = Notifier(cfg, store).deliver(low + high)
+
+    held = [event for event, delivery, _ in results if delivery == "capped"]
+    assert [event.severity for event in held] == ["digest", "digest"]
+    assert len(calls) == cfg.thresholds.max_alerts_per_hour
+    sent = [call["json"]["text"] for call in calls]
+    assert all(text.startswith("high ") for text in sent)
 
 
 def test_a_full_hour_leaves_no_room_for_the_retry(cfg, store, monkeypatch):
