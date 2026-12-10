@@ -552,6 +552,44 @@ class _RefusingNotifier(_SendingNotifier):
         raise NotifyError("telegram sendMessage refused: chat not found")
 
 
+def test_a_digest_spends_one_slot_however_many_alerts_it_carries(
+    cfg_with_rates, monkeypatch
+):
+    """The cap counts messages: five held alerts in one digest use one slot.
+
+    Each held row is marked as sent, so a cap that counted rows would let a
+    night's digest take the whole hour and hold back the live alerts after it.
+    """
+    from monitor import cli
+
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:abc")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "42")
+    monkeypatch.setattr(cli, "Notifier", _SendingNotifier)
+    with Store(cfg_with_rates.db_path) as store:
+        for n in range(5):
+            _insert_alert(store, f"held{n}", 60, "capped")
+
+    assert cli.cmd_digest(cfg_with_rates) == 0
+
+    with Store(cfg_with_rates.db_path) as store:
+        hour_ago = iso(parse_iso(utc_now()) - timedelta(hours=1))
+        assert store.sent_since(hour_ago) == 1
+        notifier = Notifier(cfg_with_rates, store)
+        notifier.send_text = lambda text: None
+        live = [
+            Event(
+                rule="peg_depeg",
+                severity="critical",
+                fingerprint=f"fp:{n}",
+                message=f"event {n}",
+            )
+            for n in range(cfg_with_rates.thresholds.max_alerts_per_hour - 1)
+        ]
+        # One slot spent, so the hour still has room for every other alert.
+        assert [d for _, d, _ in notifier.deliver(live)] == ["ok"] * len(live)
+
+
 def test_a_sent_digest_is_recorded_so_its_age_can_be_read(cfg_with_rates, monkeypatch):
     """Without a record, a digest job that stopped looks the same as a quiet one."""
     from monitor import cli

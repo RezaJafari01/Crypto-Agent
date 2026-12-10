@@ -34,6 +34,10 @@ once with the real proxy set. An empty value does not mean a direct route:
 `requests` also reads `HTTPS_PROXY`, `HTTP_PROXY` and `ALL_PROXY` from the
 environment.
 
+The hourly cap counts Telegram messages, not alerts. One digest message that
+carries twenty held alerts spends one of the hour's slots, so a big digest does
+not block the next hour's live alerts.
+
 A run whose every Telegram send failed pings the heartbeat's `/fail` URL and
 exits non-zero. A revoked token or a bot that the chat blocked still returns
 every price and balance, so without this the run would look green and the first

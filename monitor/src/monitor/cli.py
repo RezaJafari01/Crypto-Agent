@@ -177,6 +177,7 @@ def _retry_failed(
     if not notifier.configured:
         return 0, 0
     hour_ago = iso(parse_iso(utc_now()) - timedelta(hours=1))
+    # One message is one slot, so this asks how many messages the hour has left.
     room = cfg.thresholds.max_alerts_per_hour - store.sent_since(hour_ago)
     room -= sum(1 for e in events if e.severity == "critical")
     if room <= 0:
@@ -203,6 +204,7 @@ def _retry_failed(
                 break
             continue
         store.set_delivery(int(row["id"]), True, "ok")
+        store.record_send()
         sent += 1
     return sent, failed
 
@@ -760,8 +762,8 @@ def cmd_status(cfg: Config) -> int:
 
         print()
         hour_ago = iso(parse_iso(utc_now()) - timedelta(hours=1))
-        print(f"alerts last hour   {store.sent_since(hour_ago)} of "
-              f"{cfg.thresholds.max_alerts_per_hour} delivered")
+        print(f"messages last hour  {store.sent_since(hour_ago)} of "
+              f"{cfg.thresholds.max_alerts_per_hour} sent")
         # A day is the window that matches the retry rules, and counting every
         # outcome shows a slow failure (many held, many failed) that a single
         # sent-per-hour figure hides.
@@ -1112,6 +1114,8 @@ def cmd_digest(cfg: Config, force_governance: bool = False) -> int:
         except NotifyError as exc:
             return _fail(str(exc))
 
+        # One message for all the held alerts it carries, so it spends one slot.
+        store.record_send()
         store.record_snapshot("digest", "sent", 1, "COUNT", utc_now())
         # A retry is the same alert arriving late, so it must not restart the
         # rule's cooldown. Only the rows held for quiet hours or the cap are
