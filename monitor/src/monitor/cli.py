@@ -1117,6 +1117,11 @@ def cmd_test_alert(cfg: Config) -> int:
 
 
 # ----------------------------------------------------------- check-keys
+# Lines that say whether an alert can leave this machine, as opposed to whether
+# the program is safe to run. The summary names which kind failed.
+DELIVERY_CHECKS = {"proxy", "telegram", "chat"}
+
+
 def cmd_check_keys(cfg: Config) -> int:
     failures: list[str] = []
 
@@ -1212,19 +1217,44 @@ def cmd_check_keys(cfg: Config) -> int:
     )
     if problem:
         line("telegram", None, "not attempted: the proxy line above is a FAIL")
-    elif token:
+    elif token and chat:
         try:
             me = notifier.get_me()
             line("telegram", True, f"@{me['result'].get('username')} reachable {route}")
         except NotifyError as exc:
             line("telegram", False, f"not reachable {route} — {exc}")
+        else:
+            # getMe proves the token, but it never reads TELEGRAM_CHAT_ID. Only
+            # getChat does, so a wrong or revoked chat id fails here instead of
+            # at the first real alert.
+            try:
+                found = notifier.get_chat()["result"]
+                name = found.get("title") or found.get("username") or found.get("first_name")
+                line("chat", True, f"{name or 'TELEGRAM_CHAT_ID'} {chat} reachable {route}")
+            except NotifyError as exc:
+                line("chat", False, f"TELEGRAM_CHAT_ID {chat} not reachable — {exc}")
+    elif token:
+        line("telegram", None, "TELEGRAM_CHAT_ID not set, delivery unverified")
     else:
         line("telegram", None, "token not set, delivery unverified")
 
     if failures:
-        print(f"\nread-only check FAILED: {', '.join(failures)}")
+        # Two kinds of failure, and the reader needs to know which one: a key or
+        # a scan says the program is not safe to run, a telegram line says no
+        # alert can leave it. One summary would blur the second into the first.
+        readonly = [n for n in failures if n not in DELIVERY_CHECKS]
+        delivery = [n for n in failures if n in DELIVERY_CHECKS]
+        parts = []
+        if readonly:
+            parts.append(f"read-only: {', '.join(readonly)}")
+        if delivery:
+            parts.append(f"telegram delivery: {', '.join(delivery)}")
+        print(f"\ncheck FAILED — {'; '.join(parts)}")
         return 1
-    print("\nread-only confirmed")
+    if token and chat and not problem:
+        print("\nread-only confirmed and telegram delivery reached")
+    else:
+        print("\nread-only confirmed")
     return 0
 
 

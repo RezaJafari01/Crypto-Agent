@@ -155,6 +155,10 @@ class Notifier:
     def get_me(self) -> dict:
         return self._call("getMe", {})
 
+    def get_chat(self) -> dict:
+        """Read the configured chat, so a wrong TELEGRAM_CHAT_ID shows up here."""
+        return self._call("getChat", {"chat_id": self.chat_id})
+
     # -- policy ----------------------------------------------------------
     def in_quiet_hours(self) -> bool:
         window = (self.cfg.schedule.quiet_hours or "").strip()
