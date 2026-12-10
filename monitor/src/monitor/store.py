@@ -54,8 +54,9 @@ CREATE INDEX IF NOT EXISTS idx_alerts_time ON alerts (time);
 CREATE INDEX IF NOT EXISTS idx_alerts_fingerprint ON alerts (fingerprint);
 """
 
-# Bumped by each one-shot fix in Store._migrate. `PRAGMA user_version` holds it,
-# so an open database runs only the steps it has not had yet.
+# How many one-shot fixes Store._migrate has. `PRAGMA user_version` holds it, so
+# an open database runs only the steps it has not had yet. It is checked against
+# the step list, not written by a step: add a step and this number must follow.
 SCHEMA_VERSION = 2
 
 
@@ -91,32 +92,40 @@ class Store:
         """One-shot fixes for databases an older version left behind.
 
         Kept out of every open: `PRAGMA user_version` records what has run, so a
-        fresh or already-migrated database writes nothing here.
+        fresh or already-migrated database writes nothing here. A step's number
+        is its place in the list, so no step can move the version past the one
+        after it and leave that step unrun.
         """
         version = self.conn.execute("PRAGMA user_version").fetchone()[0]
-        if version < 1:
-            # Position sources now name their pool (`lp:<pool>:<token_id>`). Rows
-            # from the older `lp:<token_id>` naming are unreachable and only
-            # inflate the count; the pattern spares every row this version writes.
-            self.conn.execute(
-                "DELETE FROM snapshots WHERE source LIKE 'lp:%'"
-                " AND source NOT LIKE 'lp:0x%:%'"
-            )
-            version = 1
-        if version < 2:
-            # The hourly cap counts sends by when they left, so the row needs the
-            # time it was sent as well as the time it was raised. An older send
-            # has no such record; the raise time is the only time it has.
-            columns = {row["name"] for row in self.conn.execute("PRAGMA table_info(alerts)")}
-            if "sent_at" not in columns:
-                self.conn.execute("ALTER TABLE alerts ADD COLUMN sent_at TEXT")
-            self.conn.execute(
-                "UPDATE alerts SET sent_at=time WHERE delivered=1 AND sent_at IS NULL"
-            )
-            # The step's own number, not the constant: a later step must not
-            # find the version already bumped past it.
-            version = 2
+        steps = (
+            self._migrate_pool_less_positions,
+            self._migrate_alert_send_time,
+        )
+        for number, step in enumerate(steps, start=1):
+            if version < number:
+                step()
+                version = number
         self.conn.execute(f"PRAGMA user_version={version}")
+
+    def _migrate_pool_less_positions(self) -> None:
+        # Position sources now name their pool (`lp:<pool>:<token_id>`). Rows from
+        # the older `lp:<token_id>` naming are unreachable and only inflate the
+        # count; the pattern spares every row this version writes.
+        self.conn.execute(
+            "DELETE FROM snapshots WHERE source LIKE 'lp:%'"
+            " AND source NOT LIKE 'lp:0x%:%'"
+        )
+
+    def _migrate_alert_send_time(self) -> None:
+        # The hourly cap counts sends by when they left, so the row needs the time
+        # it was sent as well as the time it was raised. An older send has no such
+        # record; the raise time is the only time it has.
+        columns = {row["name"] for row in self.conn.execute("PRAGMA table_info(alerts)")}
+        if "sent_at" not in columns:
+            self.conn.execute("ALTER TABLE alerts ADD COLUMN sent_at TEXT")
+        self.conn.execute(
+            "UPDATE alerts SET sent_at=time WHERE delivered=1 AND sent_at IS NULL"
+        )
 
     # -- snapshots -------------------------------------------------------
     def record_snapshot(
