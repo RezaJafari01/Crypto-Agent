@@ -89,11 +89,14 @@ def test_dead_proxy_error_does_not_leak_the_token(cfg, store, monkeypatch):
     monkeypatch.setenv("TELEGRAM_PROXY", PROXY)
 
     def dead_proxy(url, **kwargs):
-        # requests puts the full url, token included, in the ProxyError text.
+        # The shape requests produced against a closed port here: the url holds the
+        # token, and the reason sits at the end of a long retry line.
         raise requests.exceptions.ProxyError(
-            "HTTPSConnectionPool(host='127.0.0.1', port=2080): Max retries exceeded "
-            f"with url: /bot{token}/sendMessage (Caused by ProxyError('Unable to connect "
-            "to proxy', NewConnectionError('Connection refused')))"
+            "HTTPSConnectionPool(host='api.telegram.org', port=443): Max retries "
+            f"exceeded with url: /bot{token}/sendMessage (Caused by "
+            "ProxyError('Unable to connect to proxy', "
+            'NewConnectionError("HTTPSConnection(host=\'127.0.0.1\', port=1): Failed '
+            'to establish a new connection: [Errno 111] Connection refused")))'
         )
 
     monkeypatch.setattr(notify_mod.requests, "post", dead_proxy)
@@ -102,9 +105,47 @@ def test_dead_proxy_error_does_not_leak_the_token(cfg, store, monkeypatch):
         Notifier(cfg, store).send_text("hello")
 
     message = str(raised.value)
+    assert message == "telegram sendMessage failed: proxy not reachable"
     assert token not in message
-    assert "<redacted>" in message
-    assert "ProxyError" in message
+
+
+def test_a_dead_proxy_reads_the_same_whatever_requests_puts_in_its_text(
+    cfg, store, monkeypatch
+):
+    """The message comes from the error type alone, never from its text."""
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:abc")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "42")
+    monkeypatch.setenv("TELEGRAM_PROXY", PROXY)
+    seen = []
+
+    for text in ("Unable to connect to proxy", "connection reset by peer: something else"):
+        def dead_proxy(url, **kwargs):
+            raise requests.exceptions.ProxyError(text)
+
+        monkeypatch.setattr(notify_mod.requests, "post", dead_proxy)
+        with pytest.raises(NotifyError) as raised:
+            Notifier(cfg, store).send_text("hello")
+        seen.append(str(raised.value))
+
+    assert seen == [
+        "telegram sendMessage failed: proxy not reachable",
+        "telegram sendMessage failed: proxy not reachable",
+    ]
+
+
+def test_another_transport_error_names_only_its_type(cfg, store, monkeypatch):
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:abc")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "42")
+
+    def slow(url, **kwargs):
+        raise requests.exceptions.ReadTimeout(f"with url: /bot123:abc/sendMessage {kwargs}")
+
+    monkeypatch.setattr(notify_mod.requests, "post", slow)
+
+    with pytest.raises(NotifyError) as raised:
+        Notifier(cfg, store).send_text("hello")
+
+    assert str(raised.value) == "telegram sendMessage failed: ReadTimeout"
 
 
 @pytest.mark.parametrize(
@@ -133,6 +174,16 @@ def test_the_usable_proxy_schemes_pass(monkeypatch):
     for value in (PROXY, "https://127.0.0.1:8443", SOCKS, "socks4://127.0.0.1:1080"):
         assert notify_mod.proxy_problem(value) is None
     assert notify_mod.proxy_problem("") is None
+
+
+def test_redact_hides_a_proxy_password(cfg, store, monkeypatch):
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:abc")
+    monkeypatch.setenv("TELEGRAM_PROXY", "http://bob:hunter2@127.0.0.1:2080")
+
+    text = Notifier(cfg, store).redact("http://bob:hunter2@127.0.0.1:2080 failed")
+
+    assert "hunter2" not in text
+    assert "bob" not in text
 
 
 def test_a_socks_proxy_is_refused_when_pysocks_is_missing(cfg, store, monkeypatch):
