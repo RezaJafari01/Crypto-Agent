@@ -39,8 +39,7 @@ CREATE TABLE IF NOT EXISTS alerts (
     message     TEXT NOT NULL,
     fingerprint TEXT NOT NULL,
     delivered   INTEGER NOT NULL DEFAULT 0,
-    delivery    TEXT,                    -- ok | failed | capped | quiet | unsent | superseded
-    sent_at     TEXT                     -- when the send was accepted, NULL if never sent
+    delivery    TEXT                     -- ok | failed | capped | quiet | unsent | superseded
 );
 
 CREATE TABLE IF NOT EXISTS sends (
@@ -63,7 +62,7 @@ CREATE INDEX IF NOT EXISTS idx_sends_at ON sends (at);
 # How many one-shot fixes Store._migrate has. `PRAGMA user_version` holds it, so
 # an open database runs only the steps it has not had yet. It is checked against
 # the step list, not written by a step: add a step and this number must follow.
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 1
 
 
 def utc_now() -> str:
@@ -100,13 +99,11 @@ class Store:
         Kept out of every open: `PRAGMA user_version` records what has run, so a
         fresh or already-migrated database writes nothing here. A step's number
         is its place in the list, so no step can move the version past the one
-        after it and leave that step unrun.
+        after it and leave that step unrun. A step that has shipped keeps its
+        slot, so a later step never takes its number.
         """
         version = self.conn.execute("PRAGMA user_version").fetchone()[0]
-        steps = (
-            self._migrate_pool_less_positions,
-            self._migrate_alert_send_time,
-        )
+        steps = (self._migrate_pool_less_positions,)
         for number, step in enumerate(steps, start=1):
             if version < number:
                 step()
@@ -120,20 +117,6 @@ class Store:
         self.conn.execute(
             "DELETE FROM snapshots WHERE source LIKE 'lp:%'"
             " AND source NOT LIKE 'lp:0x%:%'"
-        )
-
-    def _migrate_alert_send_time(self) -> None:
-        # A sent alert records when its message was accepted, beside the time the
-        # rule raised it. An older send has no such record; the raise time is the
-        # only time it has.
-        #
-        # `sends` needs no step of its own: it arrives empty with this schema, and
-        # the cap looks back only one hour, so old history would not count.
-        columns = {row["name"] for row in self.conn.execute("PRAGMA table_info(alerts)")}
-        if "sent_at" not in columns:
-            self.conn.execute("ALTER TABLE alerts ADD COLUMN sent_at TEXT")
-        self.conn.execute(
-            "UPDATE alerts SET sent_at=time WHERE delivered=1 AND sent_at IS NULL"
         )
 
     # -- snapshots -------------------------------------------------------
@@ -254,16 +237,10 @@ class Store:
         return int(cur.lastrowid)
 
     def set_delivery(self, alert_id: int, delivered: bool, delivery: str) -> None:
-        """Record what happened to one alert, and stamp the send time if it went.
-
-        `sent_at` is the time the alert's message was accepted, not the time the
-        rule fired. Every alert a digest carried gets the same stamp, because one
-        message carried them all. A send that was not accepted leaves it NULL: it
-        never went out.
-        """
+        """Record what happened to one alert."""
         self.conn.execute(
-            "UPDATE alerts SET delivered=?, delivery=?, sent_at=? WHERE id=?",
-            (1 if delivered else 0, delivery, utc_now() if delivered else None, alert_id),
+            "UPDATE alerts SET delivered=?, delivery=? WHERE id=?",
+            (1 if delivered else 0, delivery, alert_id),
         )
         self.conn.commit()
 
@@ -287,7 +264,7 @@ class Store:
         """Telegram messages that left in the window.
 
         A digest message that carries ten held alerts is one message, so this
-        counts `sends` rows, not the alert rows it stamped. The alert's own
+        counts `sends` rows, not the alert rows that went with it. The alert's own
         `time` is when the rule raised it, which can be hours before a retry
         sends it; counting that would let a backlog all leave at once, because
         every late retry was raised outside the window. The send is recorded
