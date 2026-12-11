@@ -405,6 +405,27 @@ def test_a_database_from_before_pool_named_sources_is_migrated_once(cfg):
         assert store.conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
 
 
+def test_an_already_migrated_database_runs_no_step_again(cfg, monkeypatch):
+    """Version 1 must not run step 1 a second time.
+
+    The only step today is a repeatable DELETE, so a guard that re-ran it would
+    leave no trace. This watches the step itself: a later step that is not
+    repeatable must not run on a database whose version already counts it.
+    """
+    calls: list[int] = []
+    monkeypatch.setattr(
+        Store, "_migrate_pool_less_positions", lambda self: calls.append(1)
+    )
+
+    with Store(cfg.db_path):
+        assert calls == [1], "a version-0 database did not run step 1"
+
+    calls.clear()
+    with Store(cfg.db_path):
+        pass
+    assert calls == [], "an already-migrated database ran step 1 again"
+
+
 def test_status_prints_only_sources_that_name_a_position(cfg, capsys):
     now = utc_now()
     cfg.venues.append(
