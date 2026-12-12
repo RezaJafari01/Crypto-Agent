@@ -8,8 +8,10 @@ the run is alive, not that its reads came back.
 This module asks the four live sources the monitor cannot work without —
 DefiLlama for prices, a BSC node for the chain head, the separate node that
 serves log queries for the approval watch, and Telegram's getMe for the alert
-route — and fails when one stops answering in the shape the code expects. It
-only reads: no key moves, no message is sent, nothing is stored.
+route — and fails when one stops answering in the shape the code expects. One
+exception is a price that one token does not get: that is a warning, not a
+failure, so a delisted token cannot keep the job red. It only reads: no key
+moves, no message is sent, nothing is stored.
 
 Run it by hand:
 
@@ -33,19 +35,27 @@ TELEGRAM_API = "https://api.telegram.org"
 BSC_CHAIN_ID = 56
 TIMEOUT_SECONDS = 15.0
 
-Check = tuple[bool | None, str]
+# (state, detail). State is "ok", "warn", "skip" or "fail".
+Check = tuple[str, str]
+DISPLAY = {"ok": "ok", "warn": "WARN", "skip": "skip", "fail": "FAIL"}
 
 
 def check_prices(cfg: Config) -> Check:
-    """Every configured token must come back with a positive price."""
+    """A total price failure fails. A single token without a price only warns.
+
+    DefiLlama still answers when one token leaves its list. A red run every day
+    for one delisted token teaches everyone to ignore the job, so that case is
+    reported as a warning and the rest of the prices still count.
+    """
     try:
         quotes, missing = fetch_prices(cfg)
     except PriceFetchError as exc:
-        return False, f"defillama failed: {exc}"
-    if missing:
-        return False, f"defillama returned no price for: {', '.join(missing)}"
+        return "fail", f"defillama failed: {exc}"
     sample = ", ".join(f"{q.symbol} {q.price:g}" for q in quotes[:3])
-    return True, f"{len(quotes)} prices (for example {sample}); newest {quotes[0].observed_at}"
+    got = f"{len(quotes)} prices (for example {sample}); newest {quotes[0].observed_at}"
+    if missing:
+        return "warn", f"defillama returned no price for: {', '.join(missing)}; got {got}"
+    return "ok", got
 
 
 def check_rpc() -> Check:
@@ -55,14 +65,14 @@ def check_rpc() -> Check:
         chain_hex = rpc.call(url, "eth_chainId", [], TIMEOUT_SECONDS)
         head_hex = rpc.call(url, "eth_blockNumber", [], TIMEOUT_SECONDS)
     except rpc.RpcError as exc:
-        return False, str(exc)
+        return "fail", str(exc)
     chain = int(chain_hex, 16)
     if chain != BSC_CHAIN_ID:
-        return False, f"rpc answered chain {chain}, expected {BSC_CHAIN_ID}"
+        return "fail", f"rpc answered chain {chain}, expected {BSC_CHAIN_ID}"
     head = int(head_hex, 16)
     if head <= 0:
-        return False, "rpc answered block 0"
-    return True, f"chain {chain} at block {head}"
+        return "fail", "rpc answered block 0"
+    return "ok", f"chain {chain} at block {head}"
 
 
 def check_wallet_logs(cfg: Config) -> Check:
@@ -74,12 +84,12 @@ def check_wallet_logs(cfg: Config) -> Check:
     """
     settings = cfg.wallet_events
     if not settings.enabled:
-        return None, "not checked: wallet_events.enabled is false"
+        return "skip", "not checked: wallet_events.enabled is false"
     if not cfg.wallet.configured:
-        return None, "not checked: the wallet address is not a valid 0x address"
+        return "skip", "not checked: the wallet address is not a valid 0x address"
     token = next((t for t in cfg.tokens if t.contract), None)
     if token is None:
-        return None, "not checked: no token in config has a contract"
+        return "skip", "not checked: no token in config has a contract"
 
     try:
         head = wallet_events.latest_block(settings)
@@ -94,8 +104,8 @@ def check_wallet_logs(cfg: Config) -> Check:
             int(settings.retries),
         )
     except rpc.RpcError as exc:
-        return False, str(exc)
-    return True, f"{len(rows)} {token.symbol} approval logs in 64 blocks below {head}"
+        return "fail", str(exc)
+    return "ok", f"{len(rows)} {token.symbol} approval logs in 64 blocks below {head}"
 
 
 def check_telegram() -> Check:
@@ -108,25 +118,25 @@ def check_telegram() -> Check:
     token = (os.environ.get("TELEGRAM_BOT_TOKEN") or "").strip()
     if not token:
         print("::warning::telegram getMe was not checked: TELEGRAM_BOT_TOKEN is not set")
-        return None, "not checked: TELEGRAM_BOT_TOKEN is empty"
+        return "skip", "not checked: TELEGRAM_BOT_TOKEN is empty"
 
     url = f"{TELEGRAM_API}/bot{token}/getMe"
     try:
         resp = requests.get(url, timeout=TIMEOUT_SECONDS, headers={"User-Agent": USER_AGENT})
     except Exception as exc:  # noqa: BLE001 - the type is the whole message here
         # Never the exception text: requests puts the request url, and the token, in it.
-        return False, f"getMe failed: {type(exc).__name__}"
+        return "fail", f"getMe failed: {type(exc).__name__}"
     if not resp.ok:
-        return False, f"getMe returned HTTP {resp.status_code}"
+        return "fail", f"getMe returned HTTP {resp.status_code}"
     try:
         body = resp.json()
     except ValueError:
-        return False, "getMe returned non-JSON"
+        return "fail", "getMe returned non-JSON"
     if not body.get("ok"):
         detail = body.get("description") or "no description"
-        return False, f"getMe refused: {detail}"
+        return "fail", f"getMe refused: {detail}"
     username = (body.get("result") or {}).get("username")
-    return True, f"getMe ok as @{username}" if username else "getMe ok, no username"
+    return "ok", f"getMe ok as @{username}" if username else "getMe ok, no username"
 
 
 def main() -> int:
@@ -145,15 +155,12 @@ def main() -> int:
 
     failed = False
     lines: list[str] = []
-    for name, (ok, detail) in results:
-        if ok is None:
-            state = "skip"
-        elif ok:
-            state = "ok"
-        else:
-            state = "FAIL"
+    for name, (state, detail) in results:
+        if state == "fail":
             failed = True
-        lines.append(f"{name:<11} {state:<4} {detail}")
+        elif state == "warn":
+            print(f"::warning::{name}: {detail}")
+        lines.append(f"{name:<11} {DISPLAY[state]:<4} {detail}")
 
     report = "\n".join(lines)
     print(report)
