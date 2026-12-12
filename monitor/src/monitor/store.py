@@ -59,10 +59,13 @@ CREATE INDEX IF NOT EXISTS idx_alerts_fingerprint ON alerts (fingerprint);
 CREATE INDEX IF NOT EXISTS idx_sends_at ON sends (at);
 """
 
-# How many one-shot fixes Store._migrate has. `PRAGMA user_version` holds it, so
-# an open database runs only the steps it has not had yet. It is checked against
-# the step list, not written by a step: add a step and this number must follow.
-SCHEMA_VERSION = 1
+# The one-shot fixes Store._migrate has, by method name, in the order an older
+# database must run them. A step's number is its place here plus one, and
+# `PRAGMA user_version` holds the last number that ran, so an open database runs
+# only the steps it has not had yet. A step that has shipped keeps its slot, so a
+# later step never takes its number. Names, not functions: the guard test stubs
+# one to watch whether it ran.
+MIGRATION_STEPS = ("_migrate_pool_less_positions",)
 
 
 def utc_now() -> str:
@@ -97,16 +100,12 @@ class Store:
         """One-shot fixes for databases an older version left behind.
 
         Kept out of every open: `PRAGMA user_version` records what has run, so a
-        fresh or already-migrated database writes nothing here. A step's number
-        is its place in the list, so no step can move the version past the one
-        after it and leave that step unrun. A step that has shipped keeps its
-        slot, so a later step never takes its number.
+        fresh or already-migrated database writes nothing here.
         """
         version = self.conn.execute("PRAGMA user_version").fetchone()[0]
-        steps = (self._migrate_pool_less_positions,)
-        for number, step in enumerate(steps, start=1):
+        for number, name in enumerate(MIGRATION_STEPS, start=1):
             if version < number:
-                step()
+                getattr(self, name)()
                 version = number
         self.conn.execute(f"PRAGMA user_version={version}")
 

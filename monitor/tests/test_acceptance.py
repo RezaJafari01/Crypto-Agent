@@ -24,7 +24,7 @@ from monitor.fetch.poolstats import PoolStats, PoolStatsError
 from monitor.fetch.prices import PriceFetchError, Quote
 from monitor.notify import Notifier
 from monitor.rules import RULE_DEPEG, Event, evaluate
-from monitor.store import SCHEMA_VERSION, Store, iso, parse_iso, utc_now
+from monitor.store import MIGRATION_STEPS, Store, iso, parse_iso, utc_now
 
 
 @pytest.fixture
@@ -402,7 +402,8 @@ def test_a_database_from_before_pool_named_sources_is_migrated_once(cfg):
     with Store(cfg.db_path) as store:
         assert store.snapshot_count("lp:5392016") == 0, "the old naming is dropped"
         assert store.snapshot_count(f"lp:{POOL}:7") == 1, "current rows are kept"
-        assert store.conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
+        version = store.conn.execute("PRAGMA user_version").fetchone()[0]
+        assert version == len(MIGRATION_STEPS)
 
 
 def test_an_already_migrated_database_runs_no_step_again(cfg, monkeypatch):
