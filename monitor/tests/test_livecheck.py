@@ -17,6 +17,17 @@ from monitor.fetch.prices import PriceFetchError, Quote
 ONE_PRICE = [Quote(symbol="WBNB", price=600.5, observed_at="2026-12-12T00:00:00Z")]
 
 
+def state_of(report: str, name: str) -> str:
+    """The state word for one check, whatever the rest of the column layout is."""
+    states = set(livecheck.DISPLAY.values())
+    for line in report.splitlines():
+        if line.startswith(name + " "):
+            word = next((w for w in line[len(name) :].split() if w in states), None)
+            if word:
+                return word
+    raise AssertionError(f"no summary line for {name!r}: {report!r}")
+
+
 @pytest.fixture
 def summary(tmp_path, monkeypatch):
     """A step summary file this test can read back, as GitHub would write it."""
@@ -52,7 +63,7 @@ def test_a_missing_token_price_is_a_warning_not_a_failure(
     assert "DEADCOIN" in printed
     assert "::error::" not in printed
     report = summary.read_text(encoding="utf-8")
-    assert "prices      WARN" in report
+    assert state_of(report, "prices") == "WARN"
     assert "FAIL" not in report
 
 
@@ -67,7 +78,7 @@ def test_a_total_price_failure_is_a_failure(monkeypatch, quiet_checks, summary, 
     printed = capsys.readouterr().out
     assert "::error::prices: defillama failed: defillama returned no usable prices" in printed
     report = summary.read_text(encoding="utf-8")
-    assert "prices      FAIL" in report
+    assert state_of(report, "prices") == "FAIL"
 
 
 def test_each_failed_check_prints_one_error_line(monkeypatch, quiet_checks, summary, capsys):
@@ -84,4 +95,4 @@ def test_each_failed_check_prints_one_error_line(monkeypatch, quiet_checks, summ
         "::error::bsc rpc: rpc answered chain 1",
         "::error::wallet logs: eth_getLogs refused",
     ]
-    assert "prices      ok" in summary.read_text(encoding="utf-8")
+    assert state_of(summary.read_text(encoding="utf-8"), "prices") == "ok"
