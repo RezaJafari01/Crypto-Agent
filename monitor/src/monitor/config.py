@@ -29,6 +29,13 @@ class ConfigError(Exception):
     pass
 
 
+# Endpoints that answer eth_subscribe, tried in order. No free BSC endpoint is
+# dependable for this: dRPC serves subscriptions but rate-limits a burst
+# ("upgrade to paid plan"), and publicnode accepts the subscription and then
+# pushes nothing. A keyed URL from either belongs first in the list.
+DEFAULT_STREAM_URLS = ("wss://bsc.drpc.org", "wss://bsc-rpc.publicnode.com")
+
+
 @dataclass
 class Wallet:
     chain: str
@@ -55,6 +62,7 @@ class Thresholds:
     max_alerts_per_hour: int
     cooldown_minutes: int
     lp_range_margin_ticks: int = 100   # re-entry must clear the band edge by this much
+    lp_range_warn_fraction: float = 0.05  # warn this far from an edge, as a share of price
     lp_apr_drop_fraction: float = 0.5  # collapse: fee apr at most half its 7-day median
     lp_apr_drop_points: float = 0.005  # ...and at least 0.5 points (0.5%) below it
     lp_apr_hold_reads: int = 4         # consecutive poll reads before it speaks
@@ -79,10 +87,56 @@ class GovernanceSpace:
 class DigestSettings:
     """How the digest is written: a model if one is reachable, a template if not."""
 
-    model: str = "gpt-4o-mini"
+    model: str = "gpt-5.4-mini"
     api_url: str = "https://api.openai.com/v1/chat/completions"
     timeout_seconds: float = 45.0
     weekly_day: int = 1                # ISO weekday the weekly review and proposals go out
+
+
+@dataclass
+class WalletEvents:
+    """Where the wallet's approval and position-ownership logs are read.
+
+    A separate endpoint because the default RPC refuses eth_getLogs outright;
+    this one serves a query that names a contract and a small block range.
+    """
+
+    enabled: bool = True
+    rpc_url: str = "https://bsc.publicnode.com"
+    lookback_blocks: int = 2000
+    timeout_seconds: float = 20.0
+    retries: int = 1
+
+
+@dataclass
+class LpStream:
+    """The websocket fast lane: each pool's own Swap events, between polls.
+
+    Off until `monitor watch` (or bin/stream) is started, so nothing connects
+    on a poll. `refresh_minutes` is how often the bands are re-read from the
+    chain, because an edge edited in the PancakeSwap app is not in a log.
+    """
+
+    enabled: bool = True
+    urls: list[str] = field(default_factory=lambda: list(DEFAULT_STREAM_URLS))
+    connect_seconds: float = 15.0
+    idle_seconds: float = 300.0
+    refresh_minutes: float = 30.0
+
+
+@dataclass
+class ExchangeSettings:
+    """An exchange spot account to read, disabled until a read-only key exists.
+
+    `base_url` is not cosmetic: OKX requires the host of the region the account
+    was registered in (openapi for global, us for US/AU, eea for the EU).
+    """
+
+    enabled: bool = False
+    name: str = "kraken"
+    base_url: str = "https://api.kraken.com"
+    timeout_seconds: float = 20.0
+    retries: int = 1
 
 
 @dataclass
@@ -120,6 +174,9 @@ class Config:
     governance_spaces: list[GovernanceSpace] = field(default_factory=list)
     governance_url: str = "https://hub.snapshot.org/graphql"
     gas: dict[str, Any] = field(default_factory=dict)
+    wallet_events: WalletEvents = field(default_factory=WalletEvents)
+    lp_stream: LpStream = field(default_factory=LpStream)
+    exchange: ExchangeSettings = field(default_factory=ExchangeSettings)
     digest: DigestSettings = field(default_factory=DigestSettings)
     tbill_url: str = "https://fred.stlouisfed.org/graph/fredgraph.csv?id=DTB3"
     db_path: Path = DEFAULT_DB_PATH
@@ -235,6 +292,7 @@ def load_config(path: str | os.PathLike | None = None) -> Config:
         max_alerts_per_hour=int(_require(th, "max_alerts_per_hour", "thresholds")),
         cooldown_minutes=int(_require(th, "cooldown_minutes", "thresholds")),
         lp_range_margin_ticks=int(th.get("lp_range_margin_ticks", 100)),
+        lp_range_warn_fraction=float(th.get("lp_range_warn_fraction", 0.05)),
         lp_apr_drop_fraction=float(th.get("lp_apr_drop_fraction", 0.5)),
         lp_apr_drop_points=float(th.get("lp_apr_drop_points", 0.005)),
         lp_apr_hold_reads=int(th.get("lp_apr_hold_reads", 4)),
@@ -248,6 +306,8 @@ def load_config(path: str | os.PathLike | None = None) -> Config:
     )
     if thresholds.lp_range_margin_ticks < 0:
         raise ConfigError("thresholds.lp_range_margin_ticks must not be negative")
+    if not 0 < thresholds.lp_range_warn_fraction < 0.5:
+        raise ConfigError("thresholds.lp_range_warn_fraction must be between 0 and 0.5")
     if not 0 < thresholds.lp_apr_drop_fraction < 1:
         raise ConfigError("thresholds.lp_apr_drop_fraction must be between 0 and 1")
     if thresholds.lp_apr_drop_points <= 0:
@@ -361,6 +421,106 @@ def load_config(path: str | os.PathLike | None = None) -> Config:
     if gas.get("amount_usd") is not None and float(gas["amount_usd"]) <= 0:
         raise ConfigError("gas.amount_usd must be a positive amount")
 
+    # Wallet events -------------------------------------------------------
+    # Absent means default-on with the endpoint that serves log queries: the
+    # capability is part of the spec, so silence in config must not disable it.
+    events_raw = raw.get("wallet_events") or {}
+    if not isinstance(events_raw, dict):
+        raise ConfigError("wallet_events must be a mapping")
+    events_url = str(events_raw.get("rpc_url") or WalletEvents.rpc_url).strip()
+    if not re.match(r"^https?://", events_url):
+        raise ConfigError("wallet_events.rpc_url must be an http(s) URL")
+    lookback = int(events_raw.get("lookback_blocks") or WalletEvents.lookback_blocks)
+    if not 50 <= lookback <= 100_000:
+        raise ConfigError("wallet_events.lookback_blocks must be between 50 and 100000")
+    events_timeout = float(
+        events_raw.get("timeout_seconds") or WalletEvents.timeout_seconds
+    )
+    if events_timeout <= 0:
+        raise ConfigError("wallet_events.timeout_seconds must be positive")
+    wallet_events = WalletEvents(
+        enabled=bool(events_raw.get("enabled", True)),
+        rpc_url=events_url,
+        lookback_blocks=lookback,
+        timeout_seconds=events_timeout,
+        retries=max(0, int(events_raw.get("retries", WalletEvents.retries))),
+    )
+
+    # The swap fast lane ------------------------------------------------
+    # A websocket subscription to each pool's own Swap events. Its endpoint is
+    # separate from the http one because not every http endpoint serves
+    # eth_subscribe, and the one that does is named here rather than guessed.
+    stream_raw = raw.get("lp_stream") or {}
+    if not isinstance(stream_raw, dict):
+        raise ConfigError("lp_stream must be a mapping")
+    # One URL or a list of them: the lane moves to the next after a refusal or
+    # a socket that has gone quiet, because none of the public ones is reliable.
+    stream_urls = stream_raw.get("urls", stream_raw.get("url"))
+    if isinstance(stream_urls, str):
+        stream_urls = [stream_urls]
+    if stream_urls is None:
+        stream_urls = list(DEFAULT_STREAM_URLS)
+    if not isinstance(stream_urls, list) or not stream_urls:
+        raise ConfigError("lp_stream.url must be a ws(s) URL, or a list of them")
+    cleaned_urls: list[str] = []
+    for entry in stream_urls:
+        candidate = str(entry).strip()
+        if not re.match(r"^wss?://", candidate):
+            raise ConfigError(f"lp_stream.url: '{candidate}' is not a ws:// or wss:// URL")
+        cleaned_urls.append(candidate)
+    stream_idle = float(stream_raw.get("idle_seconds") or LpStream.idle_seconds)
+    if stream_idle <= 0:
+        raise ConfigError("lp_stream.idle_seconds must be positive")
+    stream_refresh = float(
+        stream_raw.get("refresh_minutes") or LpStream.refresh_minutes
+    )
+    if stream_refresh <= 0:
+        raise ConfigError("lp_stream.refresh_minutes must be positive")
+    lp_stream = LpStream(
+        enabled=bool(stream_raw.get("enabled", True)),
+        urls=cleaned_urls,
+        connect_seconds=float(
+            stream_raw.get("connect_seconds") or LpStream.connect_seconds
+        ),
+        idle_seconds=stream_idle,
+        refresh_minutes=stream_refresh,
+    )
+
+    # Exchange ------------------------------------------------------------
+    # Off by default: without a read-only key there is nothing to read, and an
+    # enabled-but-misconfigured exchange must fail loudly rather than vanish.
+    exchange_raw = raw.get("exchange") or {}
+    if not isinstance(exchange_raw, dict):
+        raise ConfigError("exchange must be a mapping")
+    exchange_name = str(exchange_raw.get("name") or "kraken").strip().lower()
+    exchange_hosts = {
+        "kraken": "https://api.kraken.com",
+        # OKX requires the host of the region the account was registered in.
+        "okx": "https://openapi.okx.com",
+    }
+    if exchange_name not in exchange_hosts:
+        raise ConfigError(
+            f"exchange.name: '{exchange_name}' has no adapter; "
+            f"choose one of {', '.join(sorted(exchange_hosts))}"
+        )
+    exchange_base = str(
+        exchange_raw.get("base_url") or exchange_hosts[exchange_name]
+    ).strip().rstrip("/")
+    if not re.match(r"^https://", exchange_base):
+        raise ConfigError("exchange.base_url must be an https URL")
+    exchange_timeout = float(
+        exchange_raw.get("timeout_seconds") or ExchangeSettings.timeout_seconds
+    )
+    if exchange_timeout <= 0:
+        raise ConfigError("exchange.timeout_seconds must be positive")
+    exchange = ExchangeSettings(
+        enabled=bool(exchange_raw.get("enabled", False)),
+        name=exchange_name,
+        base_url=exchange_base,
+        timeout_seconds=exchange_timeout,
+        retries=max(0, int(exchange_raw.get("retries", ExchangeSettings.retries))),
+    )
+
     # Governance ----------------------------------------------------------
     # A named forum, read for the weekly digest. Proposals are never alerts.
     gov_raw = raw.get("governance") or {}
@@ -413,6 +573,9 @@ def load_config(path: str | os.PathLike | None = None) -> Config:
         governance_spaces=governance_spaces,
         governance_url=str(gov_raw.get("url") or Config.governance_url),
         gas=dict(gas),
+        wallet_events=wallet_events,
+        lp_stream=lp_stream,
+        exchange=exchange,
         digest=digest,
         tbill_url=str(yield_raw.get("tbill_url") or Config.tbill_url),
         db_path=db_path,

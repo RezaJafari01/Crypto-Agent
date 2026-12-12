@@ -24,7 +24,7 @@ from monitor.fetch.poolstats import PoolStats, PoolStatsError
 from monitor.fetch.prices import PriceFetchError, Quote
 from monitor.notify import Notifier
 from monitor.rules import RULE_DEPEG, Event, evaluate
-from monitor.store import Store, iso, parse_iso, utc_now
+from monitor.store import MIGRATION_STEPS, Store, iso, parse_iso, utc_now
 
 
 @pytest.fixture
@@ -102,7 +102,7 @@ def test_hourly_cap_holds_the_overflow(sender, cfg, store):
 
     assert len(sender) == 10
     assert [delivery for _, delivery, _ in results].count("capped") == 2
-    assert store.delivered_since("1970-01-01T00:00:00Z") == 10
+    assert store.sent_since("1970-01-01T00:00:00Z") == 10
 
 
 # -------------------------------------------------- quiet hours / immediacy
@@ -134,9 +134,13 @@ def test_source_down_says_unavailable_and_arms_nothing(monkeypatch, capsys, cfg)
     assert "balances    unavailable as of" in out
 
     with Store(cfg.db_path) as store:
-        # Only the basis marker: this program's own row, not a fetched price or
-        # balance. No lp venue is configured, so no lp marker is written either.
-        assert store.snapshot_count() == 1
+        # Only this program's own markers: the portfolio basis and the block the
+        # wallet-log watch starts from. A first scan skips nothing, so no gap row
+        # is written. None of these is a fetched price or balance. No lp venue is
+        # configured, so no lp marker is written either.
+        assert store.snapshot_count() == 2
+        assert store.latest_snapshot("scan_block", source="wallet_events") is not None
+        assert store.latest_snapshot("scan_gap", source="wallet_events") is None
         assert store.latest_snapshot("total_value_usd", source="portfolio") is None
         assert store.failures("defillama") == 1
         assert store.failures("wallet:trust_wallet") == 1
@@ -398,7 +402,35 @@ def test_a_database_from_before_pool_named_sources_is_migrated_once(cfg):
     with Store(cfg.db_path) as store:
         assert store.snapshot_count("lp:5392016") == 0, "the old naming is dropped"
         assert store.snapshot_count(f"lp:{POOL}:7") == 1, "current rows are kept"
-        assert store.conn.execute("PRAGMA user_version").fetchone()[0] == 1
+        version = store.conn.execute("PRAGMA user_version").fetchone()[0]
+        assert version == len(MIGRATION_STEPS)
+
+
+def test_an_already_migrated_database_runs_no_step_again(cfg, monkeypatch):
+    """Version 1 must not run step 1 a second time.
+
+    The only step today is a repeatable DELETE, so a guard that re-ran it would
+    leave no trace. This watches the step itself: a later step that is not
+    repeatable must not run on a database whose version already counts it.
+    """
+    calls: list[int] = []
+    monkeypatch.setattr(
+        Store, "_migrate_pool_less_positions", lambda self: calls.append(1)
+    )
+
+    with Store(cfg.db_path):
+        assert calls == [1], "a version-0 database did not run step 1"
+
+    calls.clear()
+    with Store(cfg.db_path):
+        pass
+    assert calls == [], "an already-migrated database ran step 1 again"
+
+
+def test_every_migration_step_names_a_method_on_store():
+    """A step is a name, so a typo would wait for an old database to open."""
+    for name in MIGRATION_STEPS:
+        assert callable(getattr(Store, name, None)), f"Store has no method {name}"
 
 
 def test_status_prints_only_sources_that_name_a_position(cfg, capsys):

@@ -99,13 +99,29 @@ def test_retries_stop_at_five_and_start_with_the_oldest(cfg_with_rates):
     assert [row["rule"] for row in rows] == ["r0", "r1", "r2", "r3", "r4"]
 
 
+def test_only_a_retried_block_says_when_the_alert_first_fired():
+    """A held alert is new to the reader; a resent one is late and says so."""
+    rows = [
+        {"id": 7, "severity": "digest", "rule": "gas_cost_share",
+         "time": "2026-12-08T09:05:00Z", "message": "gas cost rose"},
+        {"id": 8, "severity": "digest", "rule": "watchlist_level",
+         "time": "2026-12-08T09:30:00Z", "message": "level crossed"},
+    ]
+
+    text = compose(rows, "Summary here.", retried={7})
+
+    assert "gas_cost_share — first fired 2026-12-08T09:05:00Z" in text
+    assert "watchlist_level — 2026-12-08T09:30:00Z" in text
+    assert "watchlist_level — first fired" not in text
+
+
 def test_the_heading_says_when_an_alert_is_a_retry(cfg_with_rates):
     rows = [
-        {"severity": "digest", "rule": "watchlist_level",
+        {"id": 1, "severity": "digest", "rule": "watchlist_level",
          "time": "2026-12-03T10:00:00Z", "message": "m"}
     ]
     assert "retried" not in compose(rows, "Summary here.")
-    assert "1 retried after a failed send" in compose(rows, "Summary here.", retried=1)
+    assert "1 retried after a failed send" in compose(rows, "Summary here.", retried={1})
 
 
 def test_the_digest_resends_a_failed_alert_and_marks_it_delivered(
@@ -133,11 +149,50 @@ def test_the_digest_resends_a_failed_alert_and_marks_it_delivered(
     assert len(sent) == 1
     assert "gas_cost_share" in sent[0]
     assert "1 retried after a failed send" in sent[0]
+    assert "gas_cost_share — first fired " in sent[0]
     with Store(cfg_with_rates.db_path) as store:
         row = store.conn.execute(
             "SELECT * FROM alerts WHERE id=?", (alert_id,)
         ).fetchone()
     assert (row["delivered"], row["delivery"]) == (1, "ok")
+
+
+def test_a_digest_retry_leaves_the_cooldown_alone_but_a_held_alert_does_not(
+    cfg_with_rates, monkeypatch
+):
+    """A resend is the same alert arriving late; a held one reaches the rule now."""
+    from monitor import cli
+
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+
+    class FakeNotifier:
+        def __init__(self, cfg, store):
+            self.configured = True
+
+        def send_text(self, text):
+            pass
+
+    monkeypatch.setattr(cli, "Notifier", FakeNotifier)
+    fired_at = "2000-01-01T00:00:00Z"
+    with Store(cfg_with_rates.db_path) as store:
+        _insert_alert(store, "gas_cost_share", 60, "failed")
+        _insert_alert(store, "watchlist_level", 60, "quiet")
+        for rule in ("gas_cost_share", "watchlist_level"):
+            store.mark_rule_fired(rule)
+            store.conn.execute(
+                "UPDATE rule_state SET last_fired=? WHERE rule=?", (fired_at, rule)
+            )
+        store.conn.commit()
+
+    assert cli.cmd_digest(cfg_with_rates) == 0
+
+    with Store(cfg_with_rates.db_path) as store:
+        retried = store.rule_state("gas_cost_share")
+        held = store.rule_state("watchlist_level")
+    assert retried["last_fired"] == fired_at
+    assert retried["counter"] == 1
+    assert held["last_fired"] != fired_at
+    assert held["counter"] == 2
 
 
 def test_undelivered_alerts_are_only_those_past_the_retry_window(cfg_with_rates):
@@ -153,6 +208,23 @@ def test_undelivered_alerts_are_only_those_past_the_retry_window(cfg_with_rates)
         rows = store.undelivered_alerts()
 
     assert {row["rule"] for row in rows} == {"old_failed", "old_unsent"}
+
+
+def test_a_superseded_alert_keeps_its_row_but_stops_being_a_gap(cfg_with_rates):
+    """A failure that was later fixed is history: never sent, but not an open gap."""
+    with Store(cfg_with_rates.db_path) as store:
+        fixed = _insert_alert(store, "balance_fetch_failed", 25 * 60, "unsent")
+        store.set_delivery(fixed, False, "superseded")
+        still_open = _insert_alert(store, "old_unsent", 25 * 60, "unsent")
+
+    with Store(cfg_with_rates.db_path) as store:
+        rows = store.undelivered_alerts()
+        kept = store.conn.execute(
+            "SELECT * FROM alerts WHERE id=?", (fixed,)
+        ).fetchone()
+
+    assert [row["id"] for row in rows] == [still_open]
+    assert (kept["delivered"], kept["delivery"]) == (0, "superseded")
 
 
 def test_a_never_delivered_alert_is_named_with_its_age(cfg_with_rates, seeded):
@@ -446,8 +518,8 @@ def test_an_unreachable_model_falls_back_to_the_template(cfg_with_rates, seeded,
 
 def test_compose_keeps_the_newest_alerts_and_drops_the_oldest(cfg_with_rates):
     rows = [                             # newest first, as pending_alerts returns them
-        {"severity": "digest", "rule": "watchlist_level", "time": f"2026-12-0{i}T10:00:00Z",
-         "message": "x" * 200}
+        {"id": i, "severity": "digest", "rule": "watchlist_level",
+         "time": f"2026-12-0{i}T10:00:00Z", "message": "x" * 200}
         for i in range(8, 0, -1)
     ]
     text = compose(rows, "Summary here.", limit=900)
@@ -463,3 +535,105 @@ def test_weekly_review_says_what_it_cannot_measure(cfg_with_rates, seeded):
     assert "no 7-day-old total is stored" in text
     assert "No venue is marked as held" in text
     assert "fee income" in text.lower()
+
+
+class _SendingNotifier:
+    def __init__(self, cfg, store):
+        self.configured = True
+
+    def send_text(self, text):
+        pass
+
+
+class _RefusingNotifier(_SendingNotifier):
+    def send_text(self, text):
+        from monitor.notify import NotifyError
+
+        raise NotifyError("telegram sendMessage refused: chat not found")
+
+
+def test_a_digest_spends_one_slot_however_many_alerts_it_carries(
+    cfg_with_rates, monkeypatch
+):
+    """The cap counts messages: five held alerts in one digest use one slot.
+
+    Each held row is marked as sent, so a cap that counted rows would let a
+    night's digest take the whole hour and hold back the live alerts after it.
+    """
+    from monitor import cli
+
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:abc")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "42")
+    monkeypatch.setattr(cli, "Notifier", _SendingNotifier)
+    with Store(cfg_with_rates.db_path) as store:
+        for n in range(5):
+            _insert_alert(store, f"held{n}", 60, "capped")
+
+    assert cli.cmd_digest(cfg_with_rates) == 0
+
+    with Store(cfg_with_rates.db_path) as store:
+        hour_ago = iso(parse_iso(utc_now()) - timedelta(hours=1))
+        assert store.sent_since(hour_ago) == 1
+        notifier = Notifier(cfg_with_rates, store)
+        notifier.send_text = lambda text: None
+        live = [
+            Event(
+                rule="peg_depeg",
+                severity="critical",
+                fingerprint=f"fp:{n}",
+                message=f"event {n}",
+            )
+            for n in range(cfg_with_rates.thresholds.max_alerts_per_hour - 1)
+        ]
+        # One slot spent, so the hour still has room for every other alert.
+        assert [d for _, d, _ in notifier.deliver(live)] == ["ok"] * len(live)
+
+
+def test_a_sent_digest_is_recorded_so_its_age_can_be_read(cfg_with_rates, monkeypatch):
+    """Without a record, a digest job that stopped looks the same as a quiet one."""
+    from monitor import cli
+
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.setattr(cli, "Notifier", _SendingNotifier)
+    with Store(cfg_with_rates.db_path) as store:
+        _insert_alert(store, "gas_cost_share", 60, "quiet")   # something to carry
+
+    assert cli.cmd_digest(cfg_with_rates) == 0
+
+    with Store(cfg_with_rates.db_path) as store:
+        when = cli.last_digest(store)
+    assert when is not None
+    assert when[1] < 0.1                      # sent just now
+
+
+def test_a_digest_that_could_not_be_sent_records_nothing(cfg_with_rates, monkeypatch):
+    """A refusal must leave the old timestamp alone, so the age keeps growing."""
+    from monitor import cli
+
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.setattr(cli, "Notifier", _RefusingNotifier)
+    old = iso(parse_iso(utc_now()) - timedelta(hours=30))
+    with Store(cfg_with_rates.db_path) as store:
+        store.record_snapshot("digest", "sent", 1, "COUNT", old)
+
+    assert cli.cmd_digest(cfg_with_rates) == 1
+
+    with Store(cfg_with_rates.db_path) as store:
+        when = cli.last_digest(store)
+    assert when is not None and when[0] == old
+    assert when[1] > cli.DIGEST_STALE_HOURS
+
+
+def test_a_digest_older_than_a_day_and_two_hours_is_overdue(cfg_with_rates):
+    """The threshold is one daily send plus slack, and nothing more."""
+    from monitor import cli
+
+    fresh = iso(parse_iso(utc_now()) - timedelta(hours=25))
+    stale = iso(parse_iso(utc_now()) - timedelta(hours=27))
+    for name, stamp in (("fresh", fresh), ("stale", stale)):
+        # One store each: the newer row would answer for the older one otherwise.
+        with Store(cfg_with_rates.db_path.parent / f"digest-{name}.db") as store:
+            store.record_snapshot("digest", "sent", 1, "COUNT", stamp)
+            _, age = cli.last_digest(store)
+        assert (age > cli.DIGEST_STALE_HOURS) is (stamp == stale)

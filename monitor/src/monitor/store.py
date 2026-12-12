@@ -39,7 +39,12 @@ CREATE TABLE IF NOT EXISTS alerts (
     message     TEXT NOT NULL,
     fingerprint TEXT NOT NULL,
     delivered   INTEGER NOT NULL DEFAULT 0,
-    delivery    TEXT                     -- ok | failed | capped | quiet | unsent
+    delivery    TEXT                     -- ok | failed | capped | quiet | unsent | superseded
+);
+
+CREATE TABLE IF NOT EXISTS sends (
+    id  INTEGER PRIMARY KEY AUTOINCREMENT,
+    at  TEXT NOT NULL                  -- when telegram accepted one message
 );
 
 CREATE TABLE IF NOT EXISTS rule_state (
@@ -51,7 +56,16 @@ CREATE TABLE IF NOT EXISTS rule_state (
 CREATE INDEX IF NOT EXISTS idx_snapshots_key_time ON snapshots (key, time);
 CREATE INDEX IF NOT EXISTS idx_alerts_time ON alerts (time);
 CREATE INDEX IF NOT EXISTS idx_alerts_fingerprint ON alerts (fingerprint);
+CREATE INDEX IF NOT EXISTS idx_sends_at ON sends (at);
 """
+
+# The one-shot fixes Store._migrate has, by method name, in the order an older
+# database must run them. A step's number is its place here plus one, and
+# `PRAGMA user_version` holds the last number that ran, so an open database runs
+# only the steps it has not had yet. A step that has shipped keeps its slot, so a
+# later step never takes its number. Names, not functions: the guard test stubs
+# one to watch whether it ran.
+MIGRATION_STEPS = ("_migrate_pool_less_positions",)
 
 
 def utc_now() -> str:
@@ -88,15 +102,21 @@ class Store:
         Kept out of every open: `PRAGMA user_version` records what has run, so a
         fresh or already-migrated database writes nothing here.
         """
-        if self.conn.execute("PRAGMA user_version").fetchone()[0] >= 1:
-            return
+        version = self.conn.execute("PRAGMA user_version").fetchone()[0]
+        for number, name in enumerate(MIGRATION_STEPS, start=1):
+            if version < number:
+                getattr(self, name)()
+                version = number
+        self.conn.execute(f"PRAGMA user_version={version}")
+
+    def _migrate_pool_less_positions(self) -> None:
         # Position sources now name their pool (`lp:<pool>:<token_id>`). Rows from
         # the older `lp:<token_id>` naming are unreachable and only inflate the
         # count; the pattern spares every row this version writes.
         self.conn.execute(
-            "DELETE FROM snapshots WHERE source LIKE 'lp:%' AND source NOT LIKE 'lp:0x%:%'"
+            "DELETE FROM snapshots WHERE source LIKE 'lp:%'"
+            " AND source NOT LIKE 'lp:0x%:%'"
         )
-        self.conn.execute("PRAGMA user_version=1")
 
     # -- snapshots -------------------------------------------------------
     def record_snapshot(
@@ -104,6 +124,25 @@ class Store:
     ) -> None:
         self.conn.execute(
             "INSERT OR IGNORE INTO snapshots (time, source, key, value, unit, recorded_at)"
+            " VALUES (?, ?, ?, ?, ?, ?)",
+            (observed_at, source, key, float(value), unit, utc_now()),
+        )
+        self.conn.commit()
+
+    def replace_snapshot(
+        self, source: str, key: str, value: float, unit: str, observed_at: str
+    ) -> None:
+        """Keep one row for a marker whose new value supersedes the old one.
+
+        `record_snapshot` is keyed on (source, key, time), so two writes in the
+        same second would silently drop the second. A scan boundary is a
+        position, not a history, and it must advance even then.
+        """
+        self.conn.execute(
+            "DELETE FROM snapshots WHERE source=? AND key=?", (source, key)
+        )
+        self.conn.execute(
+            "INSERT INTO snapshots (time, source, key, value, unit, recorded_at)"
             " VALUES (?, ?, ?, ?, ?, ?)",
             (observed_at, source, key, float(value), unit, utc_now()),
         )
@@ -197,10 +236,20 @@ class Store:
         return int(cur.lastrowid)
 
     def set_delivery(self, alert_id: int, delivered: bool, delivery: str) -> None:
+        """Record what happened to one alert."""
         self.conn.execute(
             "UPDATE alerts SET delivered=?, delivery=? WHERE id=?",
             (1 if delivered else 0, delivery, alert_id),
         )
+        self.conn.commit()
+
+    def record_send(self) -> None:
+        """One row per Telegram message the api accepted.
+
+        The hourly cap counts these rows, not alert rows: one digest message can
+        carry several held alerts and must spend one slot for all of them.
+        """
+        self.conn.execute("INSERT INTO sends (at) VALUES (?)", (utc_now(),))
         self.conn.commit()
 
     def alerts_since(self, when: str) -> list[sqlite3.Row]:
@@ -210,11 +259,30 @@ class Store:
             )
         )
 
-    def delivered_since(self, when: str) -> int:
+    def sent_since(self, when: str) -> int:
+        """Telegram messages that left in the window.
+
+        A digest message that carries ten held alerts is one message, so this
+        counts `sends` rows, not the alert rows that went with it. The alert's own
+        `time` is when the rule raised it, which can be hours before a retry
+        sends it; counting that would let a backlog all leave at once, because
+        every late retry was raised outside the window. The send is recorded
+        when the api accepts it, so the count follows what left in the hour.
+        """
         row = self.conn.execute(
-            "SELECT COUNT(*) AS n FROM alerts WHERE time>=? AND delivered=1", (when,)
+            "SELECT COUNT(*) AS n FROM sends WHERE at>=?", (when,)
         ).fetchone()
         return int(row["n"])
+
+    def delivery_counts(self, hours: float = 24) -> dict[str, int]:
+        """Alerts raised in the window, counted by what happened to each one."""
+        cutoff = iso(parse_iso(utc_now()) - timedelta(hours=hours))
+        rows = self.conn.execute(
+            "SELECT COALESCE(delivery, 'pending') AS state, COUNT(*) AS n"
+            " FROM alerts WHERE time>=? GROUP BY state",
+            (cutoff,),
+        )
+        return {row["state"]: int(row["n"]) for row in rows}
 
     def pending_alerts(self) -> list[sqlite3.Row]:
         """Held for the digest: quiet-hours and over-cap alerts that were never sent."""
@@ -256,11 +324,16 @@ class Store:
         `retry_alerts` covers the first 24 hours, so anything here has already
         had its chance and is now a permanent gap rather than a pending one.
         Oldest first, so the age reported is the age of the oldest one.
+
+        `superseded` is the one exclusion: the condition that caused the alert
+        was fixed later, so the missing send is history rather than an open gap.
+        The row keeps `delivered=0` because it really was never sent.
         """
         cutoff = iso(parse_iso(utc_now()) - timedelta(hours=older_than_hours))
         return list(
             self.conn.execute(
                 "SELECT * FROM alerts WHERE delivered=0 AND time<?"
+                " AND (delivery IS NULL OR delivery!='superseded')"
                 " ORDER BY time ASC, id ASC",
                 (cutoff,),
             )
