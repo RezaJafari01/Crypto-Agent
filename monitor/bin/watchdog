@@ -7,10 +7,15 @@
 # up can be brought back within a minute, and that is the failure that has
 # actually cost coverage so far.
 #
-# Two things are checked, because they fail differently:
+# Three things are checked, because they fail differently:
 #   * supercronic is gone (crashed, killed, never started): start it again.
 #   * supercronic is alive but the schedule has stopped producing runs (its
 #     scheduler wedged, or a job has held the lock since): restart it.
+#   * the websocket fast lane (`bin/stream`) was started and is no longer
+#     running: start it again. It is not needed for coverage — the poll keeps
+#     working without it — but nothing else on this machine would ever bring it
+#     back, and a lane that died on Tuesday is worse than one never turned on,
+#     because `monitor status` still advertises it.
 # A wedged *child* that outlives the restart still holds logs/poll.lock, so the
 # restart can fail to clear that one case; the crontab's timeout is what is
 # meant to prevent it, and this script does not restart forever while waiting for
@@ -37,6 +42,12 @@ POLL_LOG="$DIR/logs/poll.log"
 # restarts before STALLED came back.
 STATE_DIR="${PIDFILE%/*}"
 STALE_COUNT_FILE="$STATE_DIR/stale-restarts"
+
+STREAM="$DIR/bin/stream"
+STREAM_LOG="$DIR/logs/stream.log"
+# Present = the lane was started and is supposed to be up. bin/stream owns this
+# file; the watchdog only reads it, so `bin/stream stop` is never undone here.
+STREAM_WANTED="$STATE_DIR/stream.wanted"
 
 INTERVAL="${INTERVAL:-60}"            # seconds between checks
 STALE_MINUTES="${STALE_MINUTES:-40}"  # no poll output this long means no poll is running
@@ -150,6 +161,38 @@ poll_written_since() {
   [ "$mtime" -ge "$1" ]
 }
 
+# The fast lane, which is the one thing here whose absence is only a latency
+# cost. Liveness is the whole test: a socket that connects and never delivers is
+# caught by the stream's own idle timeout, which exits and lands back in this
+# "not running" case. So there is no second, subtler health check to get wrong.
+#
+# No exponential backoff here. The stream already backs off internally when an
+# endpoint refuses it, and it keeps trying for hours without dying, so a stream
+# in this branch means the process is gone — usually a local problem (a moved
+# binary, a bad config) that waiting longer will not fix. Restart it at most once
+# per COOLDOWN and say so each time; a crash that repeats is evidence, not noise.
+LAST_STREAM_TRY=0
+check_stream() {
+  [ -f "$STREAM_WANTED" ] || return 0
+  if "$STREAM" status >/dev/null 2>&1; then
+    LAST_STREAM_TRY=0          # running: a later crash is restarted at once
+    return 0
+  fi
+  local now
+  now="$(date +%s)"
+  if [ "$LAST_STREAM_TRY" -ne 0 ] && [ $(( now - LAST_STREAM_TRY )) -lt "$COOLDOWN" ]; then
+    return 0
+  fi
+  LAST_STREAM_TRY="$now"
+  say "swap stream was started but is not running; starting it"
+  if "$STREAM" start >/dev/null 2>&1; then
+    say "swap stream running as $(cat "$STATE_DIR/stream.pid" 2>/dev/null || echo '?')"
+  else
+    say "swap stream did not start; next attempt in ${COOLDOWN}s — see $STREAM_LOG"
+  fi
+  return 0
+}
+
 # Count and the epoch of the restart that produced it, so a fresh watchdog can
 # tell a stall that is still running from one that ended while it was down.
 save_stale_count() {
@@ -194,6 +237,10 @@ STALE_RESTARTS=0     # consecutive restarts that produced no new output
 STALLED_NOTICE=0     # STALLED has been logged for this stall already
 STALLED_SAVED=""     # note appended to STALLED when the count came from an earlier watchdog
 check() {
+  # First, and guarded, so the early returns below (a runner start or a wedged
+  # lock) never skip the lane that has nothing to do with the runner.
+  check_stream || true
+
   if ! "$SCHEDULE" status >/dev/null 2>&1; then
     say "runner is not running; starting it"
     if "$SCHEDULE" start; then
@@ -379,6 +426,13 @@ status() {
   fi
   if [ "$age" -ge 0 ]; then
     echo "last poll output $(( age / 60 ))m ago"
+  fi
+  if [ ! -f "$STREAM_WANTED" ]; then
+    echo "swap stream not wanted (start it with 'bin/stream start')"
+  elif "$STREAM" status >/dev/null 2>&1; then
+    echo "swap stream running"
+  else
+    echo "swap stream NOT running (started again within ${INTERVAL}s)"
   fi
 }
 

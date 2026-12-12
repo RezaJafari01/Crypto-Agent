@@ -1,3 +1,11 @@
 pyyaml>=6.0
-requests>=2.31
+# The proxy transport is tested against requests 2.x; a major version can
+# change how a proxy value is read, so it is not taken unseen on a rebuild.
+requests>=2.31,<3
 python-dotenv>=1.0
+# One websocket client, for the swap fast lane (monitor watch). It opens a
+# read-only subscription to each pool's Swap events; nothing else in the
+# program needs a socket.
+websocket-client>=1.7
+# socks:// support for TELEGRAM_PROXY; requests imports it as `socks`.
+PySocks>=1.7

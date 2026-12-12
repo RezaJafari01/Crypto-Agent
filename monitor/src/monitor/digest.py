@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import os
 import re
+from collections.abc import Set
 from dataclasses import dataclass
 from datetime import timedelta
 
@@ -25,12 +26,16 @@ from . import __version__
 from .config import Config
 from .fetch.gas import SOURCE as GAS_SOURCE, settings as gas_settings
 from .fetch.governance import Proposal
+from .fetch.wallet_events import SOURCE as WALLET_EVENTS_SOURCE
 from .fetch.yields import TB_SOURCE
 from .store import Store, iso, parse_iso, utc_now
 
 FOOTER = "Automated summary, not advice."
 USER_AGENT = f"crypto-monitor/{__version__} (read-only)"
 MAX_SENTENCES = 8
+# A pending block range stays on record this long: long enough for the next
+# daily digest to name it, short enough not to nag.
+GAP_REPORT_HOURS = 26
 
 # A figure, with the minus in front of it when the minus is a sign. A hyphen
 # joining two figures ("4.21-4.22") is punctuation, not a sign, so it stays out.
@@ -377,7 +382,9 @@ def _ask(cfg: Config, payload: dict, correction: str = "") -> str:
     ]
     if correction:
         messages.append({"role": "user", "content": correction})
-    body = {"model": cfg.digest.model, "messages": messages, "temperature": 0.2}
+    # No temperature: the GPT-5 family rejects any value but the default on
+    # reasoning models, and a 400 here would silently cost every digest its prose.
+    body = {"model": cfg.digest.model, "messages": messages}
     try:
         resp = requests.post(
             cfg.digest.api_url,
@@ -544,15 +551,24 @@ def governance_section(proposals: list[Proposal], issues: list[str], days: int) 
 
 
 # ------------------------------------------------------------- assembly
+def first_fired(when: str) -> str:
+    """How a resend names its original time, so a late alert does not read as new."""
+    return f"first fired {when}"
+
+
 def compose(
     pending: list,
     summary_text: str,
     governance: str = "",
     weekly: str = "",
-    retried: int = 0,
+    retried: Set[int] = frozenset(),
     limit: int = 3800,
 ) -> str:
-    """The whole message, newest alerts first, cut to fit one Telegram message."""
+    """The whole message, newest alerts first, cut to fit one Telegram message.
+
+    `retried` holds the ids that failed to send earlier: their block names the
+    time they first fired, so a late alert does not read as a fresh one.
+    """
     parts = [f"Crypto monitor digest — {utc_now()[:10]}", summary_text]
     if weekly:
         parts.append(f"Weekly review\n{weekly}")
@@ -564,14 +580,15 @@ def compose(
         # heading says which of the two it is carrying.
         head = (
             f"Alerts since the last digest — {len(pending)}"
-            f" ({retried} retried after a failed send)"
+            f" ({len(retried)} retried after a failed send)"
             if retried
             else f"Held alerts — {len(pending)} since the last digest"
         )
         blocks: list[str] = []
         used = sum(len(part) for part in parts) + len(head)
         for row in pending:
-            block = f"[{row['severity']}] {row['rule']} — {row['time']}\n{row['message']}"
+            when = first_fired(row["time"]) if int(row["id"]) in retried else row["time"]
+            block = f"[{row['severity']}] {row['rule']} — {when}\n{row['message']}"
             if used + len(block) > limit:
                 break
             blocks.append(block)
@@ -587,9 +604,24 @@ def compose(
 
 
 def gaps_from_status(store: Store) -> list[str]:
-    """Sources whose last read failed, for the 'unavailable' sentence."""
-    return [
+    """What the digest must name as incomplete: failed reads and unread ranges.
+
+    A failed source is its own row. A wallet-log scan that succeeded but left
+    blocks behind its per-poll chunk cap is not a failure row — it never stopped
+    being readable — so it is carried in its own marker and named here. Without
+    that, a backlog would look exactly like a quiet scan.
+    """
+    gaps = [
         row["source"]
         for row in store.fetch_status()
         if int(row["consecutive_failures"]) > 0
     ]
+    skipped = store.latest_snapshot("scan_gap", source=WALLET_EVENTS_SOURCE)
+    if skipped is not None and int(skipped["value"]) > 0:
+        age = parse_iso(utc_now()) - parse_iso(skipped["time"])
+        if age <= timedelta(hours=GAP_REPORT_HOURS):
+            gaps.append(
+                f"wallet logs ({int(skipped['value'])} block(s) not scanned"
+                f" at {skipped['time']})"
+            )
+    return gaps

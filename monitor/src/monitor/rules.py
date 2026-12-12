@@ -1,5 +1,5 @@
 """Eight rules, no more: stablecoin off-peg, 24h portfolio move, failing balance
-fetch, an LP position crossing its range boundary, a pool's fee apr collapsing
+fetch, an LP position approaching or crossing its range boundary, a pool's fee apr collapsing
 under a position, a pool's tvl dropping, a pool's own price drifting from the
 market spot price, and a watchlist price level crossing.
 
@@ -15,9 +15,10 @@ from typing import Any
 
 from .config import Config
 from .fetch.gas import SOURCE as GAS_SOURCE, GasRead
-from .fetch.lp import Position
+from .fetch.lp import Position, band_distance, band_zone
 from .fetch.poolstats import SOURCE as POOL_SOURCE, PoolStats
 from .fetch.prices import Quote
+from .fetch.wallet_events import SOURCE as WALLET_EVENTS_SOURCE, Approval, PositionMove
 from .fetch.yields import TB_SOURCE, YieldRead
 from .store import Store, iso, parse_iso, utc_now
 
@@ -25,6 +26,7 @@ RULE_DEPEG = "stablecoin_depeg"
 RULE_PORTFOLIO = "portfolio_move_24h"
 RULE_BALANCE = "balance_fetch_failed"
 RULE_RANGE = "lp_range"
+RULE_RANGE_NEAR = "lp_range_near"
 RULE_APR = "lp_fee_apr_collapse"
 RULE_TVL = "pool_tvl_drop_24h"
 RULE_POOL_PRICE = "pool_price_deviation"
@@ -34,6 +36,8 @@ RULE_YIELD_SUSPICIOUS = "yield_suspicious_apy"
 RULE_BETTER_VENUE = "better_venue_7d"
 RULE_BELOW_TBILL = "yield_below_tbill"
 RULE_GAS = "gas_cost_share"
+RULE_APPROVAL = "new_token_approval"
+RULE_POSITION_MOVED = "lp_position_moved"
 
 YIELD_AVG_DAYS = 30          # the window a venue's own average comes from
 YIELD_AVG_MIN_DAYS = 20      # daily reads before that average means anything
@@ -91,6 +95,11 @@ def _median(values: list[float]) -> float:
 
 def _pct(fraction: float, places: int = 2) -> str:
     return f"{fraction * 100:,.{places}f}%"
+
+
+def _clock(timestamp: str) -> str:
+    """The time of day from a stored ISO timestamp, for a one-line message."""
+    return f"{timestamp[11:16]}Z" if len(timestamp) >= 16 else timestamp
 
 
 def _seen_recently(store: Store, fingerprint: str, cooldown_minutes: int) -> bool:
@@ -200,6 +209,11 @@ def _portfolio_events(
 
     direction = "up" if change > 0 else "down"
     fingerprint = f"portfolio:{direction}:{int(abs(change) * 100)}"
+    # One message per whole-percent bucket per cooldown, like every other rule here.
+    # Without this a portfolio sitting past the threshold re-alerts on every poll
+    # for as long as the 24h comparison keeps saying the same thing.
+    if _seen_recently(store, fingerprint, cfg.thresholds.cooldown_minutes):
+        return [], Armed(rule, True)
     return [
         Event(
             rule=rule,
@@ -243,59 +257,108 @@ def _balance_events(cfg: Config, store: Store) -> tuple[list[Event], Armed]:
     ], Armed(rule, True)
 
 
-def _range_events(cfg: Config, positions: list[Position]) -> list[Event]:
-    """Speak only when a position crosses a boundary, not on every poll.
+def _range_events(
+    cfg: Config, store: Store, positions: list[Position]
+) -> tuple[list[Event], Armed]:
+    """Speak only when a position changes state, not on every poll.
 
     The previous read is the state, so a position that has been out of range for
     a week stays quiet. Re-entry has to clear the band edge by lp_range_margin_ticks
     so a price oscillating on the boundary cannot produce a stream of alerts.
+
+    The near-edge warning is state-driven too: it speaks on the poll that carries
+    the price into the lp_range_warn_fraction window of either edge, and stays
+    silent while it sits there. Inside the band is the only place it makes sense;
+    once a position is outside, the crossing rule is the one with something to say.
+    Unlike a crossing, it also speaks on a first read that already finds the price
+    in the window: there is history missing, not a fact missing, and the position
+    is near an edge right now.
     """
     margin = cfg.thresholds.lp_range_margin_ticks
+    warn = cfg.thresholds.lp_range_warn_fraction
     events: list[Event] = []
 
     for pos in positions:
-        if pos.was_in_range is None:
-            continue  # first read only seeds the state: nothing has changed yet
-
-        if pos.was_in_range:
-            now_in = pos.in_range
-        else:
-            inner_low, inner_high = pos.tick_lower + margin, pos.tick_upper - margin
-            if inner_low < inner_high:
-                now_in = pos.in_range and inner_low < pos.tick < inner_high
-            else:
+        crossed = False
+        if pos.was_in_range is not None:
+            if pos.was_in_range:
                 now_in = pos.in_range
+            else:
+                inner_low, inner_high = pos.tick_lower + margin, pos.tick_upper - margin
+                if inner_low < inner_high:
+                    now_in = pos.in_range and inner_low < pos.tick < inner_high
+                else:
+                    now_in = pos.in_range
 
-        if now_in == pos.was_in_range:
+            if now_in != pos.was_in_range:
+                crossed = True
+                band = f"{pos.tick_lower}…{pos.tick_upper}"
+                value = f", value {_money(pos.value_usd)}" if pos.value_usd is not None else ""
+                if now_in:
+                    headline = f"LP #{pos.token_id} {pos.pair} is back inside its range"
+                    detail = f"tick {pos.tick} is inside the band {band} again (pool {pos.pool})"
+                    meaning = "The position earns fees again while the price stays in this band."
+                else:
+                    side = "below" if pos.tick < pos.tick_lower else "above"
+                    headline = f"LP #{pos.token_id} {pos.pair} left its range"
+                    detail = f"tick {pos.tick} is {side} the band {band} (pool {pos.pool})"
+                    meaning = (
+                        "Outside its band the position stops earning fees and holds one of the "
+                        "two tokens instead of both. Worth checking whether the price moved for "
+                        "a reason before deciding anything."
+                    )
+
+                events.append(
+                    Event(
+                        rule=RULE_RANGE,
+                        severity="digest",
+                        fingerprint=f"lp_range:{pos.token_id}:{'in' if now_in else 'out'}",
+                        message=(
+                            f"{headline}\n{detail}, read {pos.observed_at}{value}\n{meaning}"
+                        ),
+                    )
+                )
+
+        # A crossing already says the important thing, so a position that has
+        # just re-entered near an edge does not get a second message for it.
+        if crossed:
+            continue
+        zone = band_zone(pos.tick, pos.tick_lower, pos.tick_upper, warn)
+        if zone == 0 or zone == pos.prior_edge_zone:
             continue
 
-        band = f"{pos.tick_lower}…{pos.tick_upper}"
-        value = f", value {_money(pos.value_usd)}" if pos.value_usd is not None else ""
-        if now_in:
-            headline = f"LP #{pos.token_id} {pos.pair} is back inside its range"
-            detail = f"tick {pos.tick} is inside the band {band} again (pool {pos.pool})"
-            meaning = "The position earns fees again while the price stays in this band."
+        lower, upper = band_distance(pos.tick, pos.tick_lower, pos.tick_upper)
+        if zone < 0:
+            distance = lower
+            where = "above its lower edge"
+            fingerprint = f"lp_near:{pos.token_id}:low"
         else:
-            side = "below" if pos.tick < pos.tick_lower else "above"
-            headline = f"LP #{pos.token_id} {pos.pair} left its range"
-            detail = f"tick {pos.tick} is {side} the band {band} (pool {pos.pool})"
-            meaning = (
-                "Outside its band the position stops earning fees and holds one of the "
-                "two tokens instead of both. Worth checking whether the price moved for "
-                "a reason before deciding anything."
-            )
+            distance = upper
+            where = "below its upper edge"
+            fingerprint = f"lp_near:{pos.token_id}:high"
+        if _seen_recently(store, fingerprint, cfg.thresholds.cooldown_minutes):
+            continue  # the price came back into the window inside the cooldown
 
+        value = f" · {_money(pos.value_usd)}" if pos.value_usd is not None else ""
         events.append(
             Event(
-                rule=RULE_RANGE,
-                severity="digest",
-                fingerprint=f"lp_range:{pos.token_id}:{'in' if now_in else 'out'}",
+                rule=RULE_RANGE_NEAR,
+                severity="warn",
+                fingerprint=fingerprint,
                 message=(
-                    f"{headline}\n{detail}, read {pos.observed_at}{value}\n{meaning}"
+                    f"LP #{pos.token_id} {pos.pair} is {_pct(distance)} {where}\n"
+                    f"tick {pos.tick} · band {pos.tick_lower}…{pos.tick_upper}"
+                    f"{value} · read {_clock(pos.observed_at)}\n"
+                    f"Still in range and earning fees; past the edge it holds one token."
                 ),
             )
         )
-    return events
+
+    if positions:
+        state = Armed(RULE_RANGE_NEAR, True)
+    else:
+        state = Armed(RULE_RANGE_NEAR, False, "no lp position state this run")
+    return events, state
 
 
 def _pool_health_events(
@@ -976,6 +1039,97 @@ def gas_status(store: Store) -> Armed:
     return Armed(RULE_GAS, True)
 
 
+def _short(address: str) -> str:
+    return f"{address[:6]}…{address[-4:]}" if len(address) >= 10 else address
+
+
+def wallet_event_events(
+    cfg: Config,
+    store: Store,
+    approvals: list[Approval],
+    moves: list[PositionMove],
+) -> list[Event]:
+    """Speak once for each new approval and each ownership change, both digest tier.
+
+    Neither is in the spec's critical table, so neither jumps the queue: an
+    approval is a standing permission rather than a transfer, and an ownership
+    change can be a stake or an unstake as easily as a loss. The message says
+    which of those the program can and cannot tell apart.
+    """
+    events: list[Event] = []
+    cooldown = cfg.thresholds.cooldown_minutes
+
+    for approval in approvals:
+        fingerprint = (
+            f"approval:{approval.symbol}:{approval.spender.lower()}:{approval.tx.lower()}"
+        )
+        if _seen_recently(store, fingerprint, cooldown):
+            continue
+        if approval.unlimited:
+            amount = "an unlimited amount"
+        elif approval.amount is None:
+            amount = "an amount that could not be decoded"
+        else:
+            amount = f"{approval.amount:,.6g} {approval.symbol}"
+        events.append(
+            Event(
+                rule=RULE_APPROVAL,
+                severity="digest",
+                fingerprint=fingerprint,
+                message=(
+                    f"New approval: {approval.symbol} spendable by {_short(approval.spender)}\n"
+                    f"{amount} allowed to {approval.spender}, tx {approval.tx},"
+                    f" block {approval.block}, read {approval.observed_at}\n"
+                    f"An approval is a standing permission, not a transfer: it lets that"
+                    f" address move the token until the allowance is used or changed."
+                    f" Only the token contracts listed in config.yaml are watched."
+                ),
+            )
+        )
+
+    for move in moves:
+        fingerprint = (
+            f"lp_moved:{move.token_id}:{move.tx.lower()}:{move.block}:{move.to_addr.lower()}"
+        )
+        if _seen_recently(store, fingerprint, cooldown):
+            continue
+        events.append(
+            Event(
+                rule=RULE_POSITION_MOVED,
+                severity="digest",
+                fingerprint=fingerprint,
+                message=(
+                    f"LP #{move.token_id} changed owner\n"
+                    f"from {_short(move.from_addr)} to {_short(move.to_addr)}, tx {move.tx},"
+                    f" block {move.block}, read {move.observed_at}\n"
+                    f"The position is no longer held by the address it was last seen"
+                    f" under. The program cannot tell whether this was your transaction;"
+                    f" it can only report that the owner changed."
+                ),
+            )
+        )
+
+    return events
+
+
+def wallet_events_status(cfg: Config, store: Store) -> list[Armed]:
+    """Whether both wallet-history rules have what they need, from stored state alone."""
+    if not cfg.wallet_events.enabled:
+        reason = "wallet_events is disabled in config.yaml"
+        return [Armed(RULE_APPROVAL, False, reason), Armed(RULE_POSITION_MOVED, False, reason)]
+    if not [t for t in cfg.tokens if t.contract]:
+        reason = "no token contract in config.yaml"
+        return [Armed(RULE_APPROVAL, False, reason), Armed(RULE_POSITION_MOVED, False, reason)]
+    failures = store.failures(WALLET_EVENTS_SOURCE)
+    if failures:
+        reason = f"log scan failed {failures}x in a row"
+        return [Armed(RULE_APPROVAL, False, reason), Armed(RULE_POSITION_MOVED, False, reason)]
+    if store.latest_snapshot("scan_block", source=WALLET_EVENTS_SOURCE) is None:
+        reason = "no log scan yet"
+        return [Armed(RULE_APPROVAL, False, reason), Armed(RULE_POSITION_MOVED, False, reason)]
+    return [Armed(RULE_APPROVAL, True), Armed(RULE_POSITION_MOVED, True)]
+
+
 def evaluate(
     cfg: Config,
     store: Store,
@@ -986,6 +1140,9 @@ def evaluate(
     yield_reads: dict[str, YieldRead] | None = None,
     tbill: tuple[float, str] | None = None,
     gas: GasRead | None = None,
+    approvals: list[Approval] | tuple[()] = (),
+    position_moves: list[PositionMove] | tuple[()] = (),
+    wallet_scan: tuple[bool, str] | None = None,
 ) -> tuple[list[Event], list[Armed]]:
     events: list[Event] = []
 
@@ -999,7 +1156,8 @@ def evaluate(
     balance_events, balance_state = _balance_events(cfg, store)
     events.extend(balance_events)
 
-    events.extend(_range_events(cfg, list(positions)))
+    range_events, near_state = _range_events(cfg, store, list(positions))
+    events.extend(range_events)
     range_state = (
         Armed(RULE_RANGE, True) if positions
         else Armed(RULE_RANGE, False, "no lp position state this run")
@@ -1022,7 +1180,29 @@ def evaluate(
     gas_event_list, gas_state = gas_events(cfg, store, gas)
     events.extend(gas_event_list)
 
-    return events, [
-        depeg_state, portfolio_state, balance_state, range_state, apr_state,
-        *health_states, watch_state, *rate_states, gas_state,
+    events.extend(wallet_event_events(cfg, store, list(approvals), list(position_moves)))
+    scan_ok, scan_reason = wallet_scan or (
+        False,
+        "no wallet log scan this run",
+    )
+    wallet_states = [
+        Armed(RULE_APPROVAL, scan_ok, "" if scan_ok else scan_reason),
+        Armed(RULE_POSITION_MOVED, scan_ok, "" if scan_ok else scan_reason),
     ]
+
+    return events, [
+        depeg_state, portfolio_state, balance_state, range_state, near_state,
+        apr_state, *health_states, watch_state, *rate_states, *wallet_states,
+        gas_state,
+    ]
+
+
+def range_events_for(cfg: Config, store: Store, pos: Position) -> list[Event]:
+    """The crossing and near-edge events for a single position read.
+
+    The poll hands `_range_events` every position at once; the websocket fast
+    lane gets one fresh tick at a time and must produce exactly what the poll
+    would have produced. Both go through this, so the message, the comparison
+    against the stored state and the cooldown cannot drift apart.
+    """
+    return _range_events(cfg, store, [pos])[0]

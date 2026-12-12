@@ -16,7 +16,7 @@ from monitor.fetch.lp import (
     fee_growth_inside,
     fees_owed,
 )
-from monitor.rules import RULE_RANGE, evaluate
+from monitor.rules import RULE_RANGE, RULE_RANGE_NEAR, evaluate
 from monitor.store import iso, parse_iso, utc_now
 
 
@@ -68,6 +68,72 @@ def test_fees_owed_ignores_a_negative_delta():
 def range_events(cfg, store, *positions):
     events, _ = evaluate(cfg, store, [], None, list(positions))
     return [e for e in events if e.rule == RULE_RANGE]
+
+
+def near_events(cfg, store, *positions):
+    events, _ = evaluate(cfg, store, [], None, list(positions))
+    return [e for e in events if e.rule == RULE_RANGE_NEAR]
+
+
+def test_near_edge_warns_while_the_position_is_still_earning(cfg, store, position):
+    # Band 6900…10950. Tick 7205 sits 3.0% above the lower edge: inside the
+    # band, and well past the 100-tick re-entry margin, so only the new rule speaks.
+    pos = position(tick=7205, was_in_range=True, prior_edge_zone=0)
+    events = near_events(cfg, store, pos)
+
+    assert [(e.severity, e.fingerprint) for e in events] == [
+        ("warn", "lp_near:4391533:low")
+    ]
+    assert "3.00%" in events[0].message
+    assert "6900" in events[0].message
+    # Short enough to read on a phone in one glance: three lines, no pool address.
+    assert len(events[0].message.splitlines()) == 3
+    assert len(events[0].message) <= 200
+    assert "0x" not in events[0].message
+    assert range_events(cfg, store, pos) == []
+
+
+def test_a_position_parked_in_the_window_speaks_once(cfg, store, position):
+    pos = position(tick=7205, was_in_range=True, prior_edge_zone=-1)
+    assert near_events(cfg, store, pos) == []
+
+    # Back out of the window: also silence. Only the entry is worth a message.
+    clear = position(tick=8900, was_in_range=True, prior_edge_zone=-1)
+    assert near_events(cfg, store, clear) == []
+
+
+def test_upper_edge_has_its_own_window(cfg, store, position):
+    # 2.0% below tick 10950, the upper edge of the same band.
+    pos = position(tick=10752, was_in_range=True, prior_edge_zone=0)
+    events = near_events(cfg, store, pos)
+    assert [e.fingerprint for e in events] == ["lp_near:4391533:high"]
+    assert "10950" in events[0].message
+    assert "below its upper edge" in events[0].message
+
+
+def test_first_read_warns_if_the_price_is_already_in_the_window(cfg, store, position):
+    # No stored state, but the position is 3% from an edge as of this read.
+    events = near_events(cfg, store, position(tick=7205, was_in_range=None))
+    assert [e.fingerprint for e in events] == ["lp_near:4391533:low"]
+
+
+def test_out_of_range_positions_do_not_get_a_near_edge_warning(cfg, store, position):
+    # Leaving the band is the crossing rule's message, not a second one here.
+    out = position(tick=6800, was_in_range=True, prior_edge_zone=-1)
+    assert near_events(cfg, store, out) == []
+    assert [e.fingerprint for e in range_events(cfg, store, out)] == [
+        "lp_range:4391533:out"
+    ]
+
+
+def test_reentering_near_an_edge_says_it_once(cfg, store, position):
+    # Re-entry past the 100-tick margin but inside the 5% window: the crossing
+    # message covers it, and the near-edge rule stays quiet for that poll.
+    back = position(tick=7050, was_in_range=False, prior_edge_zone=0)
+    assert [e.fingerprint for e in range_events(cfg, store, back)] == [
+        "lp_range:4391533:in"
+    ]
+    assert near_events(cfg, store, back) == []
 
 
 def test_first_read_seeds_the_state_silently(cfg, store, position):
@@ -126,4 +192,24 @@ def test_portfolio_fires_once_the_baseline_is_a_day_old(cfg, store):
 
     events, armed = evaluate(cfg, store, [], (700.0, utc_now()))
     assert [(e.rule, e.severity) for e in events] == [("portfolio_move_24h", "critical")]
+    assert any(a.rule == "portfolio_move_24h" and a.armed for a in armed)
+
+
+def test_portfolio_repeat_inside_the_cooldown_stays_silent(cfg, store):
+    marker = iso(parse_iso(utc_now()) - timedelta(hours=26))
+    store.record_snapshot("portfolio", "basis_version", 2, "VERSION", marker)
+    store.record_snapshot(
+        "portfolio", "total_value_usd", 600.0, "USD",
+        iso(parse_iso(utc_now()) - timedelta(hours=25)),
+    )
+
+    events, _ = evaluate(cfg, store, [], (500.0, utc_now()))
+    assert [e.fingerprint for e in events] == ["portfolio:down:16"]
+    store.record_alert(
+        "portfolio_move_24h", "critical", events[0].message, events[0].fingerprint
+    )
+
+    # Same bucket one poll later: the reader already has this news.
+    again, armed = evaluate(cfg, store, [], (499.0, utc_now()))
+    assert again == []
     assert any(a.rule == "portfolio_move_24h" and a.armed for a in armed)

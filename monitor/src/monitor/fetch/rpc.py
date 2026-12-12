@@ -1,7 +1,8 @@
 """Read-only JSON-RPC for BNB Smart Chain.
 
-Only eth_getBalance and eth_call are ever sent: no key, no signature, no
-transaction. Anything outside READ_METHODS is refused before a request is made.
+Only eth_getBalance, eth_call, block-number reads and eth_getLogs are ever sent:
+no key, no signature, no transaction. Anything outside READ_METHODS is refused
+before a request is made.
 """
 
 from __future__ import annotations
@@ -14,7 +15,14 @@ import requests
 DEFAULT_RPC = "https://bsc-dataseed.binance.org"
 USER_AGENT = "crypto-monitor/0.2 (read-only)"
 READ_METHODS = frozenset(
-    {"eth_getBalance", "eth_call", "eth_blockNumber", "eth_chainId", "eth_gasPrice"}
+    {
+        "eth_getBalance",
+        "eth_call",
+        "eth_blockNumber",
+        "eth_chainId",
+        "eth_gasPrice",
+        "eth_getLogs",
+    }
 )
 
 
@@ -56,3 +64,60 @@ def call(url: str, method: str, params: list, timeout: float, retries: int = 1) 
         return result
 
     raise RpcError(f"bsc rpc {method} failed: {type(last).__name__}: {last}")
+
+
+def logs(
+    url: str,
+    address: str,
+    topics: list[str | None],
+    from_block: int,
+    to_block: int,
+    timeout: float,
+    retries: int = 1,
+) -> list[dict]:
+    """Return the event logs for one contract over a block range.
+
+    Separate from call() because a log result is a list, not a hex string, and
+    because every query here names a contract: public endpoints refuse a
+    network-wide scan, and a named one is also the honest thing to ask for.
+    """
+    if "eth_getLogs" not in READ_METHODS:
+        raise RpcError("refusing a non-read rpc method: eth_getLogs")
+
+    body = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "eth_getLogs",
+        "params": [
+            {
+                "address": address,
+                "fromBlock": hex(from_block),
+                "toBlock": hex(to_block),
+                "topics": topics,
+            }
+        ],
+    }
+    last: Exception | None = None
+
+    for attempt in range(retries + 1):
+        try:
+            resp = requests.post(
+                url, json=body, timeout=timeout, headers={"User-Agent": USER_AGENT}
+            )
+            resp.raise_for_status()
+            payload = resp.json()
+        except Exception as exc:  # noqa: BLE001 - any transport or parse failure is a missing read
+            last = exc
+            if attempt < retries:
+                time.sleep(1.5 * (attempt + 1))
+            continue
+
+        if isinstance(payload, dict) and payload.get("error"):
+            detail = payload["error"].get("message") or payload["error"]
+            raise RpcError(f"bsc rpc eth_getLogs error: {detail}")
+        result = payload.get("result") if isinstance(payload, dict) else None
+        if not isinstance(result, list):
+            raise RpcError("bsc rpc eth_getLogs returned no log list")
+        return result
+
+    raise RpcError(f"bsc rpc eth_getLogs failed: {type(last).__name__}: {last}")

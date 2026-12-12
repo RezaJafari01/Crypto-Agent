@@ -197,7 +197,14 @@ The build is done when these pass.
 7. The digest still sends with the AI endpoint unreachable (templated fallback).
 8. `monitor test-alert` arrives in the channel.
 9. The codebase contains no call to any order, withdraw or transfer endpoint — a search for those route names returns nothing.
-10. A 7-day dry run on real read-only keys produces alerts only, and touching balances during it changes nothing on any exchange.
+10. **A 7-day dry run on real read-only keys, scored by observed hours, not by the calendar.** The host is archived when idle, so "seven days elapsed" is not the same as "seven days watched". The run passes when a report built from `data/monitor.db` and `logs/` shows all five of these:
+    - **Observed coverage.** At least 140 of the 168 hours, where an hour counts as observed only when stored samples sit no more than one hour apart across it. Sampled time is summed; a gap is not rounded up into coverage.
+    - **Gap ledger.** Every unobserved stretch longer than one hour listed with its start, end, duration and cause (host archived, endpoint dead, read throttled, process stopped by hand). A stretch with no identified cause fails the run.
+    - **No invented continuity.** Any digest, summary or handover text covering the window states how many hours it actually observed, and never describes the window as a week of data.
+    - **Rules accounted for.** Every armed rule either fired and was delivered, or is listed as never triggered with the condition it watches and the closest it came — for `lp_range_near`, the distance from each band edge; for the 24h rules, how many comparable samples existed.
+    - **Read-only proven.** No stored row, log line or alert records a trade, transfer, approval or signature; touching balances on an exchange during the run changes nothing the monitor reads or sends.
+
+    **Calibration, measured 1–7 Dec 2026:** 19.9 observed hours of 144 (14%), 16 gaps longer than an hour (13 longer than two, 10 longer than six), longest gap 18.0h, longest unbroken stretch 4.2h. That window fails this criterion, and it is recorded here as the reason the criterion counts hours instead of asserting a week. The two numbers open to argument are the 140-hour floor and the one-hour gap that ends a covered stretch; both should be set before the run starts, not after it ends.
 
 ---
 
