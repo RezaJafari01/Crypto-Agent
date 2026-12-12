@@ -5,10 +5,11 @@ is also its blind spot. A provider that changes the shape of its reply leaves
 every test green while the monitor reads nothing, and the heartbeat only says
 the run is alive, not that its reads came back.
 
-This module asks the three live sources the monitor cannot work without —
-DefiLlama for prices, a BSC node for the chain head, and Telegram's getMe for
-the alert route — and fails when one stops answering in the shape the code
-expects. It only reads: no key moves, no message is sent, nothing is stored.
+This module asks the four live sources the monitor cannot work without —
+DefiLlama for prices, a BSC node for the chain head, the separate node that
+serves log queries for the approval watch, and Telegram's getMe for the alert
+route — and fails when one stops answering in the shape the code expects. It
+only reads: no key moves, no message is sent, nothing is stored.
 
 Run it by hand:
 
@@ -23,8 +24,9 @@ import sys
 import requests
 
 from .config import Config, ConfigError, load_config
-from .fetch import rpc
+from .fetch import rpc, wallet_events
 from .fetch.prices import PriceFetchError, fetch_prices
+from .fetch.wallet_events import APPROVAL_TOPIC
 
 USER_AGENT = "crypto-monitor/0.2 (read-only)"
 TELEGRAM_API = "https://api.telegram.org"
@@ -61,6 +63,39 @@ def check_rpc() -> Check:
     if head <= 0:
         return False, "rpc answered block 0"
     return True, f"chain {chain} at block {head}"
+
+
+def check_wallet_logs(cfg: Config) -> Check:
+    """One small eth_getLogs on the node the approval watch depends on.
+
+    The default BSC endpoint refuses eth_getLogs, which is why the watch names
+    its own node. The range is the same 64 blocks below the head that the scan
+    leaves for a load-balanced node, so this asks the question the watch asks.
+    """
+    settings = cfg.wallet_events
+    if not settings.enabled:
+        return None, "not checked: wallet_events.enabled is false"
+    if not cfg.wallet.configured:
+        return None, "not checked: the wallet address is not a valid 0x address"
+    token = next((t for t in cfg.tokens if t.contract), None)
+    if token is None:
+        return None, "not checked: no token in config has a contract"
+
+    try:
+        head = wallet_events.latest_block(settings)
+        owner = "0x" + cfg.wallet.address[2:].lower().rjust(64, "0")
+        rows = rpc.logs(
+            settings.rpc_url,
+            str(token.contract),
+            [APPROVAL_TOPIC, owner],
+            max(0, head - 64),
+            head - 1,
+            float(settings.timeout_seconds),
+            int(settings.retries),
+        )
+    except rpc.RpcError as exc:
+        return False, str(exc)
+    return True, f"{len(rows)} {token.symbol} approval logs in 64 blocks below {head}"
 
 
 def check_telegram() -> Check:
@@ -104,6 +139,7 @@ def main() -> int:
     results = [
         ("prices", check_prices(cfg)),
         ("bsc rpc", check_rpc()),
+        ("wallet logs", check_wallet_logs(cfg)),
         ("telegram", check_telegram()),
     ]
 
@@ -117,7 +153,7 @@ def main() -> int:
         else:
             state = "FAIL"
             failed = True
-        lines.append(f"{name:<9} {state:<4} {detail}")
+        lines.append(f"{name:<11} {state:<4} {detail}")
 
     report = "\n".join(lines)
     print(report)
