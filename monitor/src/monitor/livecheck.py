@@ -40,6 +40,15 @@ Check = tuple[str, str]
 DISPLAY = {"ok": "ok", "warn": "WARN", "skip": "skip", "fail": "FAIL"}
 
 
+def annotate(level: str, name: str, detail: str) -> None:
+    """Put one workflow command line on the run page, so the cause needs no log.
+
+    GitHub ends a workflow command at a newline, so a wrapped detail would cut
+    the annotation short. The text is folded to one line first.
+    """
+    print(f"::{level}::{name}: {' '.join(detail.split())}")
+
+
 def check_prices(cfg: Config) -> Check:
     """A total price failure fails. A single token without a price only warns.
 
@@ -144,6 +153,7 @@ def main() -> int:
         cfg = load_config()
     except ConfigError as exc:
         print(f"config    FAIL {exc}")
+        annotate("error", "config", str(exc))
         return 1
 
     results = [
@@ -158,8 +168,9 @@ def main() -> int:
     for name, (state, detail) in results:
         if state == "fail":
             failed = True
+            annotate("error", name, detail)
         elif state == "warn":
-            print(f"::warning::{name}: {detail}")
+            annotate("warning", name, detail)
         lines.append(f"{name:<11} {DISPLAY[state]:<4} {detail}")
 
     report = "\n".join(lines)
