@@ -427,6 +427,12 @@ def test_an_already_migrated_database_runs_no_step_again(cfg, monkeypatch):
     assert calls == [], "an already-migrated database ran step 1 again"
 
 
+def test_every_migration_step_names_a_method_on_store():
+    """A step is a name, so a typo would wait for an old database to open."""
+    for name in MIGRATION_STEPS:
+        assert callable(getattr(Store, name, None)), f"Store has no method {name}"
+
+
 def test_status_prints_only_sources_that_name_a_position(cfg, capsys):
     now = utc_now()
     cfg.venues.append(
