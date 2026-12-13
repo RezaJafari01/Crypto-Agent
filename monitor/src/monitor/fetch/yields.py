@@ -173,25 +173,45 @@ def _tbill_rows(cfg: Config) -> list[tuple[str, float]]:
     return rows
 
 
+def _tbill_last_success(store: Store) -> datetime | None:
+    """When FRED was last read, or None if it never was.
+
+    The age is taken from the read, not from the date inside the series: DTB3 is
+    daily and lags a business day, so on a Monday the newest value is Friday's
+    and a value-based age would call it stale all weekend.
+    """
+    for row in store.fetch_status():
+        if row["source"] == f"{TB_SOURCE}:DTB3" and row["last_success"]:
+            return parse_iso(row["last_success"])
+    return None
+
+
 def fetch_tbill(
     store: Store, cfg: Config, force: bool = False
 ) -> tuple[tuple[float, str] | None, str | None]:
-    """The latest 3-month bill yield as (fraction, date), or (None, why not)."""
-    try:
-        rows = _tbill_rows(cfg)
-    except YieldFetchError as exc:
-        return None, str(exc)
+    """The latest 3-month bill yield as (fraction, date), or (None, why not).
 
-    row = store.latest_snapshot("tbill_3m", source=f"{TB_SOURCE}:DTB3")
-    age_ok = row is not None and (
-        datetime.now(timezone.utc) - parse_iso(row["time"])
+    A successful read is reused for TBILL_REFRESH_HOURS. The poll runs every 15
+    minutes, so without the gate it asked FRED 96 times a day for a daily
+    series, and a slow FRED cost every one of those polls its timeout.
+    """
+    source = f"{TB_SOURCE}:DTB3"
+    last = _tbill_last_success(store)
+    fresh = last is not None and (
+        datetime.now(timezone.utc) - last
     ).total_seconds() / 3600 < TBILL_REFRESH_HOURS
-    if force or not age_ok:
+
+    if force or not fresh:
+        try:
+            rows = _tbill_rows(cfg)
+        except YieldFetchError as exc:
+            return None, str(exc)
         for day, rate in rows[-5:]:
             # The series is daily; a date at midnight UTC is the read's own stamp.
-            store.record_snapshot(f"{TB_SOURCE}:DTB3", "tbill_3m", rate, "RATIO", f"{day}T00:00:00Z")
-        row = store.latest_snapshot("tbill_3m", source=f"{TB_SOURCE}:DTB3")
+            store.record_snapshot(source, "tbill_3m", rate, "RATIO", f"{day}T00:00:00Z")
+        store.mark_success(source)
 
+    row = store.latest_snapshot("tbill_3m", source=source)
     if row is None:
         return None, "no t-bill value stored"
     return float(row["value"]), row["time"]
