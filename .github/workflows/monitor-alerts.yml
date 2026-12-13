@@ -68,6 +68,10 @@ jobs:
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          # The address and the position ids are not in the public config.yaml.
+          # Both are secrets, so a run that prints one prints *** instead.
+          MONITOR_WALLET_ADDRESS: ${{ secrets.MONITOR_WALLET_ADDRESS }}
+          MONITOR_LP_TOKEN_IDS: ${{ secrets.MONITOR_LP_TOKEN_IDS }}
         # A run whose every send failed exits non-zero, so a broken alert route
         # shows as a red run instead of a quiet one.
         run: PYTHONPATH=src python -m monitor once
