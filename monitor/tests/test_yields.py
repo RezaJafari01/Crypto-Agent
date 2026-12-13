@@ -9,7 +9,7 @@ from __future__ import annotations
 from datetime import timedelta
 
 from monitor.config import YieldVenue
-from monitor.fetch.yields import YieldRead
+from monitor.fetch.yields import YieldFetchError, YieldRead, fetch_tbill
 from monitor.rules import (
     RULE_BELOW_TBILL,
     RULE_BETTER_VENUE,
@@ -179,3 +179,47 @@ def test_no_venue_configured_disarms_all_four(cfg, store):
         RULE_YIELD_DROP, RULE_YIELD_SUSPICIOUS, RULE_BETTER_VENUE, RULE_BELOW_TBILL
     }
     assert all(not a.armed and "no yield venue" in a.reason for a in armed)
+
+
+# ------------------------------------------------------- when the bill is read
+# DTB3 is a daily series and the poll runs every 15 minutes. The read is gated
+# on when FRED was last asked, not on the date of the value: a Monday value is
+# Friday's, so a value-based age would refetch all weekend.
+def test_a_fresh_bill_read_is_reused_without_asking_again(cfg, store, monkeypatch):
+    def asked(_cfg):
+        raise AssertionError("FRED was asked again while a fresh read was stored")
+
+    monkeypatch.setattr("monitor.fetch.yields._tbill_rows", asked)
+    record_bill(store, [0.0422])
+    store.mark_success("fred:DTB3")
+
+    rate, stamp = fetch_tbill(store, cfg)
+
+    assert rate == 0.0422
+    assert stamp.startswith(days_ago(0)[:10])
+
+
+def test_an_old_read_is_fetched_again(cfg, store, monkeypatch):
+    monkeypatch.setattr("monitor.fetch.yields.TBILL_REFRESH_HOURS", 0)
+    monkeypatch.setattr(
+        "monitor.fetch.yields._tbill_rows",
+        lambda _cfg: [(days_ago(2)[:10], 0.0400), (days_ago(1)[:10], 0.0411)],
+    )
+    store.mark_success("fred:DTB3")
+
+    rate, stamp = fetch_tbill(store, cfg)
+
+    assert rate == 0.0411
+    assert stamp.startswith(days_ago(1)[:10])
+
+
+def test_a_failing_fetch_with_nothing_stored_says_why(cfg, store, monkeypatch):
+    def unreachable(_cfg):
+        raise YieldFetchError("fredgraph.csv?id=DTB3 unreachable after 3 attempts")
+
+    monkeypatch.setattr("monitor.fetch.yields._tbill_rows", unreachable)
+
+    rate, why = fetch_tbill(store, cfg)
+
+    assert rate is None
+    assert "unreachable" in why
