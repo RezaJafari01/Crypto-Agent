@@ -26,7 +26,7 @@ from monitor.rules import (
 from monitor.store import Store, utc_now
 
 POOL = "0x7f51c8aaa6b0599abd16674e2b17fec7a9f674a1"
-WALLET = "0xc412556E132418aE4b50071e4C9752068A7Ef3Ab"
+WALLET = "0x1111111111111111111111111111111111111111"
 SPENDER = "0x1111111254EEB25477B68fb85Ed929f73A960582"
 
 
@@ -44,7 +44,7 @@ def approval(unlimited: bool = True, tx: str = "0xabc") -> Approval:
 
 def move(tx: str = "0xdef") -> PositionMove:
     return PositionMove(
-        token_id=5391533,
+        token_id=4391533,
         from_addr=WALLET,
         to_addr="0x2222222222222222222222222222222222222222",
         tx=tx,
@@ -78,7 +78,7 @@ def test_scan_names_the_token_and_decodes_the_spender(monkeypatch, cfg):
                     TRANSFER_TOPIC,
                     "0x" + WALLET[2:].lower().rjust(64, "0"),
                     "0x" + "22" * 20,
-                    "0x" + format(5391533, "064x"),
+                    "0x" + format(4391533, "064x"),
                 ],
                 "data": "0x",
                 "transactionHash": "0xdef",
@@ -87,11 +87,11 @@ def test_scan_names_the_token_and_decodes_the_spender(monkeypatch, cfg):
         ]
 
     monkeypatch.setattr("monitor.fetch.wallet_events.rpc.logs", fake_logs)
-    approvals, moves = scan(cfg, [5391533], 10, 20)
+    approvals, moves = scan(cfg, [4391533], 10, 20)
 
     assert len(approvals) == 1 and approvals[0].symbol == "USDT"
     assert approvals[0].unlimited and approvals[0].spender.lower() == SPENDER.lower()
-    assert len(moves) == 1 and moves[0].token_id == 5391533
+    assert len(moves) == 1 and moves[0].token_id == 4391533
     assert moves[0].from_addr.lower() == WALLET.lower()
     # Every contract in config is asked, and the range is the caller's.
     assert len(calls) == 2
@@ -350,13 +350,13 @@ def test_a_capped_scan_fails_the_run_and_is_named_in_the_digest(monkeypatch, cfg
 # ------------------------------------------------------------ concentration
 def test_status_shows_each_positions_share_of_the_portfolio(cfg, capsys):
     cfg.venues.append(
-        {"kind": "lp", "name": "pancake_v3", "pair": "CAKE/USDT", "token_id": 5391533}
+        {"kind": "lp", "name": "pancake_v3", "pair": "CAKE/USDT", "token_id": 4391533}
     )
     with Store(cfg.db_path) as store:
         now = utc_now()
-        store.record_snapshot(f"lp:{POOL}:5391533", "tick", 4391, "TICK", now)
-        store.record_snapshot(f"lp:{POOL}:5391533", "in_range", 1, "BOOL", now)
-        store.record_snapshot(f"lp:{POOL}:5391533", "value_usd", 400.0, "USD", now)
+        store.record_snapshot(f"lp:{POOL}:4391533", "tick", 4391, "TICK", now)
+        store.record_snapshot(f"lp:{POOL}:4391533", "in_range", 1, "BOOL", now)
+        store.record_snapshot(f"lp:{POOL}:4391533", "value_usd", 400.0, "USD", now)
         store.record_snapshot("portfolio", "total_value_usd", 1000.0, "USD", now)
         store.record_snapshot("pancake_v3", "positions_complete", 1, "BOOL", now)
 

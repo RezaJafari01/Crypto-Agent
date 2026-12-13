@@ -59,7 +59,7 @@ def test_the_tick_is_read_from_the_fifth_data_word():
 
 
 def test_a_negative_tick_survives_the_int24_decode():
-    # #5511486's pool was at tick -9314 when this was checked on chain.
+    # #4511486's pool was at tick -9314 when this was checked on chain.
     assert swap_tick(swap_log(-9314, pool=OTHER_POOL)) == -9314
 
 
@@ -105,7 +105,7 @@ def test_a_swap_inside_the_edge_window_warns_once(cfg, store, position):
     assert tick == 6950
     assert [e.rule for e in events] == [RULE_RANGE_NEAR]
     assert events[0].severity == "warn"
-    assert events[0].fingerprint == "lp_near:5391533:low"
+    assert events[0].fingerprint == "lp_near:4391533:low"
     assert "above its lower edge" in events[0].message
 
     # The state is written back, so the same price does not speak twice.
@@ -122,13 +122,13 @@ def test_a_swap_that_leaves_the_band_is_announced_once(cfg, store, position):
     events, _ = apply_swap(cfg, store, [pos], swap_log(6800))
 
     assert [e.rule for e in events] == [RULE_RANGE]
-    assert events[0].fingerprint == "lp_range:5391533:out"
+    assert events[0].fingerprint == "lp_range:4391533:out"
     assert "left its range" in events[0].message
 
     # The poll reads the stored in_range next, so it must not say it again.
     again, _ = apply_swap(cfg, store, [pos], swap_log(6800))
     assert again == []
-    stored = store.latest_snapshot("in_range", source=f"lp:{POOL}:5391533")
+    stored = store.latest_snapshot("in_range", source=f"lp:{POOL}:4391533")
     assert int(stored["value"]) == 0
 
 
@@ -136,14 +136,14 @@ def test_only_the_positions_in_that_pool_are_evaluated(cfg, store, position):
     held = position(tick=4391)
     held.was_in_range = True
     held.prior_edge_zone = 0
-    elsewhere = position(token_id=5511486, pool=OTHER_POOL, tick=0, tick_lower=-5700, tick_upper=5300)
+    elsewhere = position(token_id=4511486, pool=OTHER_POOL, tick=0, tick_lower=-5700, tick_upper=5300)
     elsewhere.was_in_range = True
     elsewhere.prior_edge_zone = 0
 
     events, _ = apply_swap(cfg, store, [held, elsewhere], swap_log(6800))
 
     assert [e.rule for e in events] == [RULE_RANGE]
-    assert events[0].fingerprint == "lp_range:5391533:out"
+    assert events[0].fingerprint == "lp_range:4391533:out"
     assert elsewhere.was_in_range is True
 
 
@@ -157,7 +157,7 @@ def test_a_non_swap_log_changes_nothing(cfg, store, position):
 
     assert (events, tick) == ([], None)
     assert pos.was_in_range is True
-    assert store.latest_snapshot("in_range", source=f"lp:{POOL}:5391533") is None
+    assert store.latest_snapshot("in_range", source=f"lp:{POOL}:4391533") is None
 
 
 class QuietSocket:
@@ -278,7 +278,7 @@ def test_the_first_swap_records_state_even_with_nothing_to_say(cfg, store, posit
     events, _ = apply_swap(cfg, store, [pos], swap_log(4391))
 
     assert events == []
-    stored = store.latest_snapshot("in_range", source=f"lp:{POOL}:5391533")
+    stored = store.latest_snapshot("in_range", source=f"lp:{POOL}:4391533")
     assert int(stored["value"]) == 0
     assert pos.was_in_range is False
     assert pos.prior_edge_zone == 0

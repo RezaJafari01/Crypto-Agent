@@ -393,14 +393,14 @@ def test_a_database_from_before_pool_named_sources_is_migrated_once(cfg):
     now = utc_now()
     with Store(cfg.db_path) as store:
         # Left by a version whose position sources were `lp:<token_id>`.
-        store.record_snapshot("lp:5392016", "tick", 100, "TICK", now)
-        store.record_snapshot("lp:5392016", "in_range", 1, "BOOL", now)
+        store.record_snapshot("lp:4392016", "tick", 100, "TICK", now)
+        store.record_snapshot("lp:4392016", "in_range", 1, "BOOL", now)
         store.record_snapshot(f"lp:{POOL}:7", "tick", 100, "TICK", now)
         store.conn.execute("PRAGMA user_version=0")
         store.conn.commit()
 
     with Store(cfg.db_path) as store:
-        assert store.snapshot_count("lp:5392016") == 0, "the old naming is dropped"
+        assert store.snapshot_count("lp:4392016") == 0, "the old naming is dropped"
         assert store.snapshot_count(f"lp:{POOL}:7") == 1, "current rows are kept"
         version = store.conn.execute("PRAGMA user_version").fetchone()[0]
         assert version == len(MIGRATION_STEPS)
@@ -457,7 +457,7 @@ def test_status_says_unavailable_when_no_stored_source_is_a_position(cfg, capsys
     with Store(cfg.db_path) as store:
         store.conn.execute(
             "INSERT INTO snapshots (time, source, key, value, unit, recorded_at)"
-            " VALUES (?, 'lp:5392016', 'tick', 100, 'TICK', ?)",
+            " VALUES (?, 'lp:4392016', 'tick', 100, 'TICK', ?)",
             (utc_now(), utc_now()),
         )
         store.conn.commit()

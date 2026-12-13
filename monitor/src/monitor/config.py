@@ -18,6 +18,12 @@ DEFAULT_DB_PATH = MONITOR_DIR / "data" / "monitor.db"
 ENV_PATH = MONITOR_DIR / ".env"
 
 ADDRESS_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
+# Two settings identify what is watched, so a public repository cannot hold them:
+# the wallet address and the position token ids. Each comes from the environment
+# (monitor/.env locally, a repository secret in GitHub Actions) and fills the
+# empty slot config.yaml leaves for it.
+WALLET_ADDRESS_ENV = "MONITOR_WALLET_ADDRESS"
+LP_TOKEN_IDS_ENV = "MONITOR_LP_TOKEN_IDS"
 # A key named like this in config.yaml is a hard error: secrets belong in .env.
 SECRET_KEY_RE = re.compile(
     r"(api[_-]?key|apikey|secret|private[_-]?key|passphrase|mnemonic|seed[_-]?phrase|bot[_-]?token)",
@@ -265,6 +271,16 @@ def load_config(path: str | os.PathLike | None = None) -> Config:
     if not wallets:
         raise ConfigError("wallets: at least one entry is required")
 
+    env_address = os.environ.get(WALLET_ADDRESS_ENV, "").strip()
+    if env_address:
+        if not ADDRESS_RE.match(env_address):
+            raise ConfigError(
+                f"{WALLET_ADDRESS_ENV} is not a 0x address: {env_address!r}"
+            )
+        # Phase 1 reads one wallet, so the environment replaces the first entry.
+        wallets[0].address = env_address
+        wallets[0].configured = True
+
     # Tokens -------------------------------------------------------------
     tokens: list[Token] = []
     for i, entry in enumerate(_require(raw, "tokens", "config")):
@@ -349,10 +365,40 @@ def load_config(path: str | os.PathLike | None = None) -> Config:
         venue["kind"] = str(entry.get("kind", "")).lower()
         if venue["kind"] == "lp":
             token_id = entry.get("token_id")
-            if not isinstance(token_id, int) or isinstance(token_id, bool) or token_id <= 0:
+            if token_id is None:
+                venue["token_id"] = None        # filled from the environment below
+            elif isinstance(token_id, bool) or not isinstance(token_id, int) or token_id <= 0:
                 raise ConfigError(f"{where}.token_id must be a positive integer for an lp venue")
-            venue["token_id"] = token_id
+            else:
+                venue["token_id"] = token_id
         venues.append(venue)
+
+    # One id per lp venue, in the order the venues appear. A count that does not
+    # match is a hard error: a shifted list would read a stranger's position and
+    # report it as yours.
+    lp_venues = [v for v in venues if v["kind"] == "lp"]
+    env_ids = os.environ.get(LP_TOKEN_IDS_ENV, "").strip()
+    if env_ids:
+        listed = [part for part in re.split(r"[,\s]+", env_ids) if part]
+        if len(listed) != len(lp_venues):
+            raise ConfigError(
+                f"{LP_TOKEN_IDS_ENV} lists {len(listed)} id(s), but config.yaml has "
+                f"{len(lp_venues)} lp venue(s); give one id per venue, in the same order"
+            )
+        for venue, part in zip(lp_venues, listed):
+            if not part.isdigit() or int(part) <= 0:
+                raise ConfigError(f"{LP_TOKEN_IDS_ENV}: '{part}' is not a positive integer")
+            venue["token_id"] = int(part)
+    unset = [
+        str(v.get("pair") or f"lp venue {i}")
+        for i, v in enumerate(lp_venues)
+        if not v.get("token_id")
+    ]
+    if unset:
+        raise ConfigError(
+            f"venues: no token_id for {', '.join(unset)}; set {LP_TOKEN_IDS_ENV} "
+            "to one id per lp venue in order, or put token_id back in config.yaml"
+        )
 
     # Watchlist ----------------------------------------------------------
     # Levels are user-set, so a typo is a hard error rather than a rule that

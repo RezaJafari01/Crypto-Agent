@@ -18,6 +18,15 @@ All commands below run from this directory.
 unusable, so after a workspace restore that one command is enough to bring the
 runner back. Secrets live in `.env`, which is gitignored.
 
+`config.yaml` is public: it holds what to watch and when to speak, never who.
+The wallet address and the position token ids identify you, so they are not in
+it. `MONITOR_WALLET_ADDRESS` holds the one 0x address, and
+`MONITOR_LP_TOKEN_IDS` holds one PancakeSwap v3 position id per lp venue, in
+config order, comma separated. Both come from `.env` here and from repository
+secrets in GitHub Actions. A count that does not match the venues is a hard
+error, so an id cannot land on the wrong position. Neither value is a key: the
+program still never asks for a seed phrase or a private key.
+
 ## Alerts
 
 Alerts go to one Telegram chat. `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` in

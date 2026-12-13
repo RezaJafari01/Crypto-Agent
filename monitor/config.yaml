@@ -11,19 +11,28 @@ schedule:
   digest_timezone: Europe/London
   quiet_hours: "23:00-07:00"      # only digest-tier alerts wait; `monitor digest` sends them
 
+# This file is public. Two settings identify what is watched and are NOT here:
+# the wallet address and the position token ids. They arrive in the environment
+# as MONITOR_WALLET_ADDRESS and MONITOR_LP_TOKEN_IDS (monitor/.env locally, a
+# repository secret in GitHub Actions). Neither is a key: the program still
+# never asks for a seed phrase or a private key.
+
 wallets:
-  # Public address only. The program never asks for a seed phrase or private key.
+  # The address comes from MONITOR_WALLET_ADDRESS. An empty address here is not
+  # an error: the run reports the balance checks as unavailable and says why.
   - chain: bsc
-    address: "0xc412556E132418aE4b50071e4C9752068A7Ef3Ab"   # public address only
+    address: ""
     label: trust_wallet
 
 venues:
-  # Your PancakeSwap v3 positions on BNB Chain, by position token id.
-  # Each is read read-only: pool price, liquidity amounts, uncollected fees, range.
-  - {name: pancake_v3, chain: bsc, kind: lp, pair: "CAKE/USDT",  fee_tier: "0.25%", token_id: 5392016}
-  - {name: pancake_v3, chain: bsc, kind: lp, pair: "CAKE/USDT",  fee_tier: "0.25%", token_id: 5391533}
-  - {name: pancake_v3, chain: bsc, kind: lp, pair: "ASTER/USDT", fee_tier: "0.25%", token_id: 5511486}
-  - {name: pancake_v3, chain: bsc, kind: lp, pair: "ETH/USDT",   fee_tier: "0.05%", token_id: 5607449}
+  # Your PancakeSwap v3 positions on BNB Chain. Each is read read-only: pool
+  # price, liquidity amounts, uncollected fees, range. The token id is what
+  # names a position, so it is not written here: MONITOR_LP_TOKEN_IDS carries
+  # one id per lp venue, in this order.
+  - {name: pancake_v3, chain: bsc, kind: lp, pair: "CAKE/USDT",  fee_tier: "0.25%"}
+  - {name: pancake_v3, chain: bsc, kind: lp, pair: "CAKE/USDT",  fee_tier: "0.25%"}
+  - {name: pancake_v3, chain: bsc, kind: lp, pair: "ASTER/USDT", fee_tier: "0.25%"}
+  - {name: pancake_v3, chain: bsc, kind: lp, pair: "ETH/USDT",   fee_tier: "0.05%"}
 
 # Tokens priced from the free public source, and read from the wallet above.
 # price_id is a DefiLlama id; contract+decimals are used to read BEP-20 balances.
