@@ -30,7 +30,7 @@ def test_amounts_are_symmetric_when_price_is_at_the_middle():
 
 
 def test_amounts_use_the_pool_price_inside_the_band():
-    # Liquidity, tick and band of position 5392016 as read from the chain.
+    # Liquidity, tick and band of position 4392016 as read from the chain.
     raw0, raw1 = amounts_from_liquidity(425864300236025461047, 4391, 2250, 13250)
     value = raw0 / 10**18 * 1.5478 + raw1 / 10**18 * 0.99943   # DefiLlama, same read
     assert abs(value - 243.89) / 243.89 < 0.01, value
@@ -82,7 +82,7 @@ def test_near_edge_warns_while_the_position_is_still_earning(cfg, store, positio
     events = near_events(cfg, store, pos)
 
     assert [(e.severity, e.fingerprint) for e in events] == [
-        ("warn", "lp_near:5391533:low")
+        ("warn", "lp_near:4391533:low")
     ]
     assert "3.00%" in events[0].message
     assert "6900" in events[0].message
@@ -106,7 +106,7 @@ def test_upper_edge_has_its_own_window(cfg, store, position):
     # 2.0% below tick 10950, the upper edge of the same band.
     pos = position(tick=10752, was_in_range=True, prior_edge_zone=0)
     events = near_events(cfg, store, pos)
-    assert [e.fingerprint for e in events] == ["lp_near:5391533:high"]
+    assert [e.fingerprint for e in events] == ["lp_near:4391533:high"]
     assert "10950" in events[0].message
     assert "below its upper edge" in events[0].message
 
@@ -114,7 +114,7 @@ def test_upper_edge_has_its_own_window(cfg, store, position):
 def test_first_read_warns_if_the_price_is_already_in_the_window(cfg, store, position):
     # No stored state, but the position is 3% from an edge as of this read.
     events = near_events(cfg, store, position(tick=7205, was_in_range=None))
-    assert [e.fingerprint for e in events] == ["lp_near:5391533:low"]
+    assert [e.fingerprint for e in events] == ["lp_near:4391533:low"]
 
 
 def test_out_of_range_positions_do_not_get_a_near_edge_warning(cfg, store, position):
@@ -122,7 +122,7 @@ def test_out_of_range_positions_do_not_get_a_near_edge_warning(cfg, store, posit
     out = position(tick=6800, was_in_range=True, prior_edge_zone=-1)
     assert near_events(cfg, store, out) == []
     assert [e.fingerprint for e in range_events(cfg, store, out)] == [
-        "lp_range:5391533:out"
+        "lp_range:4391533:out"
     ]
 
 
@@ -131,7 +131,7 @@ def test_reentering_near_an_edge_says_it_once(cfg, store, position):
     # message covers it, and the near-edge rule stays quiet for that poll.
     back = position(tick=7050, was_in_range=False, prior_edge_zone=0)
     assert [e.fingerprint for e in range_events(cfg, store, back)] == [
-        "lp_range:5391533:in"
+        "lp_range:4391533:in"
     ]
     assert near_events(cfg, store, back) == []
 
@@ -145,7 +145,7 @@ def test_leaving_the_band_speaks_once_with_the_band(cfg, store, position):
     events = range_events(cfg, store, out)
 
     assert [(e.severity, e.fingerprint) for e in events] == [
-        ("digest", "lp_range:5391533:out")
+        ("digest", "lp_range:4391533:out")
     ]
     assert "6900" in events[0].message and "10950" in events[0].message
     assert "below" in events[0].message
@@ -161,7 +161,7 @@ def test_reentry_needs_to_clear_the_band_edge(cfg, store, position):
 
     back = position(tick=7500, was_in_range=False)
     events = range_events(cfg, store, back)
-    assert [e.fingerprint for e in events] == ["lp_range:5391533:in"]
+    assert [e.fingerprint for e in events] == ["lp_range:4391533:in"]
     assert "back inside" in events[0].message
 
 

@@ -97,7 +97,7 @@ def test_tvl_drop_fires_at_a_quarter(cfg, store, position):
     fired = tvl_events(cfg, store, pos, 70_000)
     assert [e.severity for e in fired] == ["critical"]
     assert "30.0%" in fired[0].message
-    assert "LP #5391533" in fired[0].message
+    assert "LP #4391533" in fired[0].message
 
 
 def test_tvl_drop_needs_a_yesterday_read(cfg, store, position):

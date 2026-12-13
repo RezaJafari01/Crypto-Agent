@@ -35,4 +35,6 @@ jobs:
       - name: Read the live endpoints
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          # The wallet check reads the address, which is a secret, not config.yaml.
+          MONITOR_WALLET_ADDRESS: ${{ secrets.MONITOR_WALLET_ADDRESS }}
         run: PYTHONPATH=src python -m monitor.livecheck

@@ -20,7 +20,7 @@ OTHER_POOL = "0x8ec186cd1ad51c380bd23fde29f852226647616c"
 
 def position(pool: str = POOL) -> Position:
     return Position(
-        token_id=5392016,
+        token_id=4392016,
         pair="CAKE/USDT",
         pool=pool,
         fee=2500,

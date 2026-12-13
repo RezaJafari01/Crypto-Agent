@@ -23,7 +23,7 @@ def cfg(tmp_path) -> Config:
         wallets=[
             Wallet(
                 chain="bsc",
-                address="0xc412556E132418aE4b50071e4C9752068A7Ef3Ab",
+                address="0x1111111111111111111111111111111111111111",
                 label="trust_wallet",
                 configured=True,
             )
@@ -73,7 +73,7 @@ def position():
 
     def make(**overrides) -> Position:
         values = dict(
-            token_id=5391533,
+            token_id=4391533,
             pair="CAKE/USDT",
             pool="0x7f51c8aaa6b0599abd16674e2b17fec7a9f674a1",
             fee=2500,

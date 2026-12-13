@@ -1402,8 +1402,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if not cfg.wallet.configured:
         print(
-            f"warning: wallet '{cfg.wallet.label}' has no valid bsc address in config.yaml;"
-            " balance-dependent checks will report unavailable.",
+            f"warning: wallet '{cfg.wallet.label}' has no bsc address; set"
+            " MONITOR_WALLET_ADDRESS (or wallets[0].address in config.yaml)."
+            " Balance-dependent checks will report unavailable.",
             file=sys.stderr,
         )
 
