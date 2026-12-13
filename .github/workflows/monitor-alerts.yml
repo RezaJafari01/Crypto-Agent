@@ -1,0 +1,93 @@
+name: monitor alerts
+
+# The alert poll, on GitHub's scheduler instead of a machine of your own.
+#
+# This runs `monitor once`, the same command monitor/deploy/crontab runs every
+# 15 minutes: fetch, evaluate the rules, send what fired, store the snapshot.
+# It is not `monitor watch`. That command holds a websocket open until it is
+# killed, so a job that ends after a few minutes would leave gaps and one that
+# never ends would hold a runner forever. The poll is the alert path; the socket
+# lane is the seconds-fast addition for a machine that stays up.
+#
+# Telegram values are repository secrets. They are handed to the step as
+# environment variables, which is where notify.py reads them; no file holds them.
+#
+# Two limits are GitHub's, not the monitor's:
+# - A schedule is best effort. Under load, a run can start late or be dropped.
+# - A private repository counts every minute of every run against its monthly
+#   allowance. 96 runs a day is a lot of them; see the note at the bottom.
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Overlapping polls would read the same state twice and could send twice.
+concurrency:
+  group: monitor-alerts
+  cancel-in-progress: false
+
+jobs:
+  poll:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: monitor
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: monitor/requirements.txt
+
+      # The rules keep their state in monitor/data/monitor.db (gitignored): which
+      # level a price has already spoken at, the hour's send count, the cooldown,
+      # the consecutive reads an apr drop needs. A fresh runner starts with an
+      # empty database, and an empty database means every "says it once" rule
+      # says it again on every run. So the file is carried between runs.
+      #
+      # A cache entry cannot be rewritten, so each run saves under its own key
+      # and the next one restores the newest entry by prefix. That is why the
+      # restore step is separate from the save step at the end.
+      - name: Restore the state database
+        uses: actions/cache/restore@v4
+        with:
+          path: monitor/data/monitor.db
+          key: monitor-db-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            monitor-db-
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Read, evaluate and alert
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        # A run whose every send failed exits non-zero, so a broken alert route
+        # shows as a red run instead of a quiet one.
+        run: PYTHONPATH=src python -m monitor once
+
+      # `if: always()` so the state from a run that alerted and then failed a
+      # read is still kept. The guard keeps the step quiet on the very first run,
+      # when no database exists yet to save.
+      - name: Save the state database
+        if: always() && hashFiles('monitor/data/monitor.db') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: monitor/data/monitor.db
+          key: monitor-db-${{ github.run_id }}-${{ github.run_attempt }}
+
+# Changing the cadence: 96 runs a day at roughly a minute each is about 3,000
+# minutes a month, more than the 2,000 a private repository gets on the free
+# plan. `17 * * * *` (hourly) costs about a quarter of that. The soak time for
+# the rules shortens with the interval: lp_apr_hold_reads: 4 is written as about
+# an hour of 15-minute reads, so hourly reads make it four hours.
+#
+# A schedule also stops once the repository has had no activity for 60 days, and
+# GitHub sends a warning mail before it does. Any push, including a commit that
+# only touches this comment, starts it again.
