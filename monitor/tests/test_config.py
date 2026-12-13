@@ -1,0 +1,183 @@
+"""The two settings that are not in the public config.yaml.
+
+They name what is watched, so the loader is the only thing between a typo and a
+wrong position: an id list that shifts by one reads a stranger's position and
+reports it as yours.
+"""
+
+from __future__ import annotations
+
+import textwrap
+
+import pytest
+
+from monitor.config import ConfigError, load_config
+
+ADDRESS = "0x1111111111111111111111111111111111111111"
+IDS = [4392016, 4391533, 4511486, 4607449]
+VENUE_PAIRS = ["CAKE/USDT", "CAKE/USDT", "ASTER/USDT", "ETH/USDT"]
+
+# The shape config.yaml has on the public repository: the address empty and no
+# token_id on a venue. Everything else is the minimum the loader requires.
+CONFIG = textwrap.dedent(
+    """
+    base_currency: USD
+
+    schedule:
+      poll_minutes: 15
+      digest_at: "08:00"
+      digest_timezone: Europe/London
+
+    wallets:
+      - chain: bsc
+        address: ""
+        label: trust_wallet
+
+    venues:
+      - {name: pancake_v3, chain: bsc, kind: lp, pair: "CAKE/USDT",  fee_tier: "0.25%"}
+      - {name: pancake_v3, chain: bsc, kind: lp, pair: "CAKE/USDT",  fee_tier: "0.25%"}
+      - {name: pancake_v3, chain: bsc, kind: lp, pair: "ASTER/USDT", fee_tier: "0.25%"}
+      - {name: pancake_v3, chain: bsc, kind: lp, pair: "ETH/USDT",   fee_tier: "0.05%"}
+
+    tokens:
+      - {symbol: BNB, price_id: "coingecko:binancecoin", decimals: 18}
+
+    price_source:
+      name: defillama
+      url: https://coins.llama.fi/prices/current
+      timeout_seconds: 10
+      retries: 2
+
+    thresholds:
+      peg_warn: 0.005
+      peg_critical: 0.02
+      portfolio_move_24h: 0.10
+      balance_failures_to_alert: 2
+      max_alerts_per_hour: 10
+      cooldown_minutes: 60
+    """
+)
+
+
+@pytest.fixture
+def config_file(tmp_path, monkeypatch):
+    """A config on disk, with no .env and no inherited settings.
+
+    monitor/.env is pointed at a file that does not exist: a developer who runs
+    the monitor on this machine has the real values in that file, and those must
+    not decide what these tests see.
+    """
+    monkeypatch.setattr("monitor.config.ENV_PATH", tmp_path / "absent.env")
+    monkeypatch.delenv("MONITOR_WALLET_ADDRESS", raising=False)
+    monkeypatch.delenv("MONITOR_LP_TOKEN_IDS", raising=False)
+    path = tmp_path / "config.yaml"
+    path.write_text(CONFIG, encoding="utf-8")
+    return path
+
+
+def test_both_settings_fill_the_empty_slots(config_file, monkeypatch):
+    monkeypatch.setenv("MONITOR_WALLET_ADDRESS", ADDRESS)
+    monkeypatch.setenv("MONITOR_LP_TOKEN_IDS", ",".join(str(i) for i in IDS))
+
+    cfg = load_config(config_file)
+
+    assert cfg.wallet.address == ADDRESS
+    assert cfg.wallet.configured is True
+    # One id per venue, in the order the venues are written: pair and id move
+    # together, so the fourth venue cannot end up holding the first id.
+    assert [(v["pair"], v["token_id"]) for v in cfg.venues] == list(zip(VENUE_PAIRS, IDS))
+
+
+def test_whitespace_around_the_values_is_ignored(config_file, monkeypatch):
+    """A value pasted from a secret can carry a newline or a space; it still loads."""
+    monkeypatch.setenv("MONITOR_WALLET_ADDRESS", f"  {ADDRESS}\n")
+    monkeypatch.setenv("MONITOR_LP_TOKEN_IDS", " 4392016 , 4391533 , 4511486 , 4607449 ")
+
+    cfg = load_config(config_file)
+
+    assert cfg.wallet.address == ADDRESS
+    assert [v["token_id"] for v in cfg.venues] == IDS
+
+
+def test_no_environment_is_an_error_not_an_empty_watch(config_file):
+    with pytest.raises(ConfigError) as exc:
+        load_config(config_file)
+
+    message = str(exc.value)
+    assert "no token_id" in message
+    assert "MONITOR_LP_TOKEN_IDS" in message
+
+
+def test_a_count_that_does_not_match_the_venues_is_refused(config_file, monkeypatch):
+    monkeypatch.setenv("MONITOR_WALLET_ADDRESS", ADDRESS)
+    monkeypatch.setenv("MONITOR_LP_TOKEN_IDS", "4392016,4391533")
+
+    with pytest.raises(ConfigError) as exc:
+        load_config(config_file)
+
+    message = str(exc.value)
+    assert "2 id(s)" in message and "4 lp venue(s)" in message
+
+
+def test_more_ids_than_venues_is_refused(config_file, monkeypatch):
+    monkeypatch.setenv("MONITOR_WALLET_ADDRESS", ADDRESS)
+    monkeypatch.setenv("MONITOR_LP_TOKEN_IDS", "1,2,3,4,5")
+
+    with pytest.raises(ConfigError) as exc:
+        load_config(config_file)
+
+    assert "5 id(s)" in str(exc.value)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "4392016,4391533,4511486,oops",   # not a number
+        "4392016,4391533,4511486,0",      # zero names no position
+        "4392016,4391533,4511486,-7",     # negative names no position
+        "4392016,4391533,4511486,1.5",    # a fraction names no position
+    ],
+)
+def test_a_bad_id_is_refused(config_file, monkeypatch, bad):
+    monkeypatch.setenv("MONITOR_WALLET_ADDRESS", ADDRESS)
+    monkeypatch.setenv("MONITOR_LP_TOKEN_IDS", bad)
+
+    with pytest.raises(ConfigError) as exc:
+        load_config(config_file)
+
+    message = str(exc.value)
+    assert "MONITOR_LP_TOKEN_IDS" in message
+    assert bad.rsplit(",", 1)[-1] in message
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "0xnothex",                                        # not hex
+        "0xc412556E132418aE4b50071e4C9752068A7Ef3Ab00",     # 42 characters
+        "c412556E132418aE4b50071e4C9752068A7Ef3Ab",         # no 0x prefix
+        "0x412556E132418aE4b50071e4C9752068A7Ef3Ab",        # 39 characters
+    ],
+)
+def test_an_invalid_address_is_refused(config_file, monkeypatch, bad):
+    monkeypatch.setenv("MONITOR_WALLET_ADDRESS", bad)
+    monkeypatch.setenv("MONITOR_LP_TOKEN_IDS", ",".join(str(i) for i in IDS))
+
+    with pytest.raises(ConfigError) as exc:
+        load_config(config_file)
+
+    assert "MONITOR_WALLET_ADDRESS" in str(exc.value)
+
+
+def test_an_address_still_in_the_file_still_works(tmp_path, monkeypatch):
+    """Writing the address into config.yaml keeps working; the environment only wins."""
+    monkeypatch.setattr("monitor.config.ENV_PATH", tmp_path / "absent.env")
+    monkeypatch.delenv("MONITOR_WALLET_ADDRESS", raising=False)
+    monkeypatch.setenv("MONITOR_LP_TOKEN_IDS", ",".join(str(i) for i in IDS))
+    path = tmp_path / "config.yaml"
+    path.write_text(CONFIG.replace('address: ""', f'address: "{ADDRESS}"'), encoding="utf-8")
+
+    cfg = load_config(path)
+
+    assert cfg.wallet.address == ADDRESS
+    assert cfg.wallet.configured is True
