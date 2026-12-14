@@ -305,6 +305,26 @@ def test_check_keys_confirms_a_token_and_a_chat(cfg, monkeypatch, capsys):
     assert "read-only confirmed and telegram delivery reached" in out
 
 
+def test_check_keys_does_not_read_a_comment_as_a_credential(cfg, monkeypatch, capsys):
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:abc")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "42")
+    cfg.path.write_text(
+        "# This file is public. Neither value is a key: neither is a secret.\n"
+        "base_currency: USD\n",
+        encoding="utf-8",
+    )
+
+    def fake_post(url, **kwargs):
+        if url.endswith("/getMe"):
+            return _Reply({"ok": True, "result": {"username": "bot"}})
+        return _Reply({"ok": True, "result": {"title": "My chat"}})
+
+    monkeypatch.setattr(notify_mod.requests, "post", fake_post)
+
+    assert cli.cmd_check_keys(cfg) == 0
+    assert "no credentials in config.yaml" in capsys.readouterr().out
+
+
 def test_the_poll_retry_reports_a_socks_proxy_instead_of_sending(cfg, store, monkeypatch):
     socks_setup(monkeypatch, pysocks=False)
     alert_id = store.record_alert("peg_depeg", "critical", "USDT slipped", "fp:1")
