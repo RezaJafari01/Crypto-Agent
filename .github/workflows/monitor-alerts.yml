@@ -18,7 +18,7 @@ name: monitor alerts
 #   allowance. 96 runs a day is a lot of them; see the note at the bottom.
 on:
   schedule:
-    - cron: "*/15 * * * *"
+    - cron: "17 * * * *"
   workflow_dispatch:
 
 permissions:

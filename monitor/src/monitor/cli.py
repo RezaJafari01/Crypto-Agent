@@ -1335,6 +1335,10 @@ def cmd_check_keys(cfg: Config) -> int:
 def _secret_patterns(text: str) -> list[str]:
     found: list[str] = []
     for line in text.splitlines():
+        # A comment is not a key. The note that says where the two identifying
+        # values live must not read as one.
+        if line.lstrip().startswith("#"):
+            continue
         key = line.split(":", 1)[0].strip() if ":" in line else ""
         if key and SECRET_KEY_RE.search(key):
             found.append(key)
