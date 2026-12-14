@@ -1,0 +1,78 @@
+name: monitor digest
+
+# The daily digest, on GitHub's scheduler beside the poll.
+#
+# Why this job exists: `monitor once` holds a digest-tier alert when it falls in
+# quiet hours (23:00-07:00 London) or when the hourly send cap is reached, and
+# marks it undelivered. `monitor digest` is what sends those held alerts, the
+# stored summary and the weekly governance review. Without this job the poll
+# writes them and nothing ever reads them.
+#
+# The cron is hourly on purpose. `digest_at` is a local wall-clock time in a zone
+# that moves with daylight saving, and GitHub's cron is UTC, so a fixed UTC hour
+# would be an hour wrong for half the year. Instead the job starts every hour and
+# `--if-due` decides: it sends only when that zone's clock is past `digest_at`
+# and no digest left in the last 20 hours. A dropped slot then costs an hour, not
+# the day.
+on:
+  schedule:
+    - cron: "7 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# The poll and this job share one state database, and a cache entry cannot be
+# rewritten. The same group name in monitor-alerts.yml makes them take turns, so
+# neither saves a database the other is still writing.
+concurrency:
+  group: monitor-state
+  cancel-in-progress: false
+
+jobs:
+  digest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: monitor
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: monitor/requirements.txt
+
+      # The held alerts and the `last_digest` stamp live in the same database the
+      # poll writes, so it is restored by the same prefix.
+      - name: Restore the state database
+        uses: actions/cache/restore@v4
+        with:
+          path: monitor/data/monitor.db
+          key: monitor-db-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            monitor-db-
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Send the digest if it is due
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          MONITOR_WALLET_ADDRESS: ${{ secrets.MONITOR_WALLET_ADDRESS }}
+          MONITOR_LP_TOKEN_IDS: ${{ secrets.MONITOR_LP_TOKEN_IDS }}
+          # Optional: the model writes the prose, and the template is used when
+          # this is absent or the endpoint is down.
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          # Optional: an outside check that notices when no run arrives at all.
+          HEARTBEAT_URL: ${{ secrets.HEARTBEAT_URL }}
+        run: PYTHONPATH=src python -m monitor digest --if-due
+
+      - name: Save the state database
+        if: always() && hashFiles('monitor/data/monitor.db') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: monitor/data/monitor.db
+          key: monitor-db-${{ github.run_id }}-${{ github.run_attempt }}
