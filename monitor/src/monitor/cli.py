@@ -7,7 +7,7 @@ import importlib.util
 import re
 import sys
 from collections.abc import Sequence
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -1000,7 +1000,7 @@ def _print_yields(cfg: Config, store: Store) -> None:
     if tbill is None:
         print(f"  {'t-bill':<14} unavailable as of {utc_now()} — no bill value stored yet")
     else:
-        print(f"  {'t-bill':<18}{tbill[0] * 100:>6,.2f}%  FRED DTB3, {tbill[1]}")
+        print(f"  {'t-bill':<18}{tbill[0] * 100:>6,.2f}%  3-month bill, {tbill[1]}")
 
 
 def _print_gas(cfg: Config, store: Store) -> None:
@@ -1059,6 +1059,52 @@ def last_digest(store: Store) -> tuple[str, float] | None:
     return row["time"], age
 
 
+# A scheduled digest sends at most once a day. The floor is below 24 hours so a
+# slot GitHub drops costs the digest nothing: the next run an hour later sends it.
+DIGEST_MIN_HOURS = 20.0
+
+
+def digest_due(
+    cfg: Config, store: Store, now: datetime | None = None
+) -> tuple[bool, str]:
+    """Whether a scheduled digest should send now, and why not when it should not.
+
+    The cron is hourly and in UTC, but `digest_at` is a local wall-clock time in
+    `digest_timezone`, which moves with daylight saving. Reading the clock here,
+    in that zone, keeps 08:00 London at 08:00 all year. Any run after that time
+    on a day with no digest yet sends it, so a run GitHub drops is caught by the
+    next one instead of losing the day.
+
+    `now` is the local wall clock, and the suite passes it so a test does not
+    depend on when it runs.
+    """
+    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+    try:
+        due_at = datetime.strptime(cfg.schedule.digest_at, "%H:%M").time()
+    except ValueError:
+        # A setting this run cannot read must not swallow the whole digest.
+        return True, ""
+    try:
+        tz = ZoneInfo(cfg.schedule.digest_timezone)
+    except (ZoneInfoNotFoundError, ValueError):
+        tz = ZoneInfo("UTC")
+
+    if now is None:
+        local = datetime.now(tz)
+    elif now.tzinfo is None:
+        local = now.replace(tzinfo=tz)
+    else:
+        local = now.astimezone(tz)
+
+    if local.time() < due_at:
+        return False, f"before {cfg.schedule.digest_at} {cfg.schedule.digest_timezone}"
+    last = last_digest(store)
+    if last is not None and last[1] < DIGEST_MIN_HOURS:
+        return False, f"already sent {last[1]:.1f}h ago"
+    return True, ""
+
+
 def _weekly_day(cfg: Config) -> bool:
     """Whether today is the digest's weekly day, in the schedule's own timezone."""
     from datetime import datetime
@@ -1071,15 +1117,27 @@ def _weekly_day(cfg: Config) -> bool:
     return datetime.now(tz).isoweekday() == cfg.digest.weekly_day
 
 
-def cmd_digest(cfg: Config, force_governance: bool = False) -> int:
+def cmd_digest(
+    cfg: Config, force_governance: bool = False, if_due: bool = False
+) -> int:
     """Send the daily summary: stored numbers, held alerts, and the weekly sections.
 
     The summary comes from the model when one is reachable and from the template
     when it is not, so a missing key or a dead endpoint costs the prose, not the
     digest. Held alerts are marked delivered only after the message is accepted,
     and proposals only marked seen once they have actually been sent.
+
+    `if_due` is for a schedule that runs more often than the digest: the run
+    returns before doing anything when the local clock is before `digest_at` or
+    a digest already left in the last day.
     """
     with _open(cfg) as store:
+        if if_due:
+            due, why = digest_due(cfg, store)
+            if not due:
+                print(f"digest          not due: {why}")
+                return 0
+
         # A send that failed is tried again here while it is still news, so the
         # digest is the retry path as well as the daily summary.
         retries = store.retry_alerts()
@@ -1371,6 +1429,11 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="include the weekly review and governance even when today is not the weekly day",
     )
+    digest_parser.add_argument(
+        "--if-due",
+        action="store_true",
+        help="send only after digest_at in its timezone, and at most once a day",
+    )
     backfill_parser = sub.add_parser(
         "backfill", help="load rate history so averages and trends work now"
     )
@@ -1417,7 +1480,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "status":
         return cmd_status(cfg)
     if args.command == "digest":
-        return cmd_digest(cfg, force_governance=args.governance)
+        return cmd_digest(
+            cfg, force_governance=args.governance, if_due=args.if_due
+        )
     if args.command == "watch":
         return cmd_watch(cfg, seconds=args.seconds)
     if args.command == "backfill":
