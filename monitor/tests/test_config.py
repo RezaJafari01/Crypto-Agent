@@ -169,6 +169,44 @@ def test_an_invalid_address_is_refused(config_file, monkeypatch, bad):
     assert "MONITOR_WALLET_ADDRESS" in str(exc.value)
 
 
+def _with_yields(config_file, body: str):
+    """The same config with a `yields:` section appended."""
+    config_file.write_text(CONFIG + "\nyields:\n" + body, encoding="utf-8")
+    return config_file
+
+
+def test_the_bill_sources_keep_the_order_given(config_file, monkeypatch):
+    """The first name is the one asked first: that is the whole point of the list."""
+    monkeypatch.setenv("MONITOR_WALLET_ADDRESS", ADDRESS)
+    monkeypatch.setenv("MONITOR_LP_TOKEN_IDS", ",".join(str(i) for i in IDS))
+    path = _with_yields(config_file, "  tbill_sources: [yieldwatch, fred]\n")
+
+    cfg = load_config(path)
+
+    assert cfg.tbill_sources == ["yieldwatch", "fred"]
+
+
+def test_the_bill_sources_default_to_fred_first(config_file, monkeypatch):
+    monkeypatch.setenv("MONITOR_WALLET_ADDRESS", ADDRESS)
+    monkeypatch.setenv("MONITOR_LP_TOKEN_IDS", ",".join(str(i) for i in IDS))
+
+    cfg = load_config(config_file)
+
+    assert cfg.tbill_sources == ["fred", "yieldwatch"]
+
+
+@pytest.mark.parametrize("body", ["  tbill_sources: [bloomberg]\n", "  tbill_sources: []\n"])
+def test_an_unusable_bill_source_list_is_refused(config_file, monkeypatch, body):
+    monkeypatch.setenv("MONITOR_WALLET_ADDRESS", ADDRESS)
+    monkeypatch.setenv("MONITOR_LP_TOKEN_IDS", ",".join(str(i) for i in IDS))
+    path = _with_yields(config_file, body)
+
+    with pytest.raises(ConfigError) as exc:
+        load_config(path)
+
+    assert "tbill_sources" in str(exc.value)
+
+
 def test_an_address_still_in_the_file_still_works(tmp_path, monkeypatch):
     """Writing the address into config.yaml keeps working; the environment only wins."""
     monkeypatch.setattr("monitor.config.ENV_PATH", tmp_path / "absent.env")
