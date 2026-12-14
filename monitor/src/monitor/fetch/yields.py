@@ -152,7 +152,10 @@ def fetch_yields(
     return reads, issues
 
 
-def _tbill_rows(cfg: Config) -> list[tuple[str, float]]:
+TBILL_FALLBACK_URL = "https://yieldwatch.io/api/rates/latest.json"
+
+
+def _tbill_rows_fred(cfg: Config) -> list[tuple[str, float]]:
     """The DTB3 series as (date, fraction), oldest first, only days with a value."""
     resp = _get(cfg, cfg.tbill_url)
     lines = resp.text.splitlines()
@@ -171,6 +174,44 @@ def _tbill_rows(cfg: Config) -> list[tuple[str, float]]:
     if not rows:
         raise YieldFetchError("t-bill response has no numeric row")
     return rows
+
+
+def _tbill_rows_yieldwatch(cfg: Config) -> list[tuple[str, float]]:
+    """Fallback: latest 3-month bill rate from yieldwatch.io (percent -> fraction)."""
+    resp = _get(cfg, TBILL_FALLBACK_URL)
+    try:
+        payload = resp.json()
+    except ValueError as exc:
+        raise YieldFetchError(f"t-bill fallback response is not json ({exc})") from None
+    data = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(data, dict):
+        raise YieldFetchError("t-bill fallback response has no data object")
+    date = data.get("date")
+    rates = data.get("rates")
+    if not date or not isinstance(rates, list):
+        raise YieldFetchError("t-bill fallback response has no date/rates")
+    for entry in rates:
+        if isinstance(entry, dict) and entry.get("maturity") == "3MO":
+            try:
+                return [(str(date), float(entry["rate"]) / 100)]
+            except (TypeError, ValueError) as exc:
+                raise YieldFetchError(f"t-bill fallback rate is not numeric ({exc})") from None
+    raise YieldFetchError("t-bill fallback response has no 3MO rate")
+
+
+def _tbill_rows(cfg: Config) -> list[tuple[str, float]]:
+    """The 3-month bill as (date, fraction) rows, oldest first.
+
+    FRED is the primary source. It is unreachable from some networks (including
+    GitHub Actions runners), so a fallback source is tried when FRED fails.
+    """
+    try:
+        return _tbill_rows_fred(cfg)
+    except YieldFetchError as exc:
+        try:
+            return _tbill_rows_yieldwatch(cfg)
+        except YieldFetchError as fallback_exc:
+            raise YieldFetchError(f"{exc}; fallback: {fallback_exc}") from None
 
 
 def _tbill_last_success(store: Store) -> datetime | None:
