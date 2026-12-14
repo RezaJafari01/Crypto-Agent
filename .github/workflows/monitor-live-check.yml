@@ -37,4 +37,7 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           # The wallet check reads the address, which is a secret, not config.yaml.
           MONITOR_WALLET_ADDRESS: ${{ secrets.MONITOR_WALLET_ADDRESS }}
+          # The loader needs one id per lp venue, so the config cannot load without
+          # these either, even though this job reads no position.
+          MONITOR_LP_TOKEN_IDS: ${{ secrets.MONITOR_LP_TOKEN_IDS }}
         run: PYTHONPATH=src python -m monitor.livecheck
