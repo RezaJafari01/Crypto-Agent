@@ -39,6 +39,10 @@ class ConfigError(Exception):
 # dependable for this: dRPC serves subscriptions but rate-limits a burst
 # ("upgrade to paid plan"), and publicnode accepts the subscription and then
 # pushes nothing. A keyed URL from either belongs first in the list.
+# The 3-month bill's sources, in the order tried when config.yaml names none.
+# FRED is the fuller series; yieldwatch is the second source for networks where
+# FRED does not answer at all, such as the GitHub runner.
+TBILL_SOURCES = ("fred", "yieldwatch")
 DEFAULT_STREAM_URLS = ("wss://bsc.drpc.org", "wss://bsc-rpc.publicnode.com")
 
 
@@ -185,6 +189,9 @@ class Config:
     exchange: ExchangeSettings = field(default_factory=ExchangeSettings)
     digest: DigestSettings = field(default_factory=DigestSettings)
     tbill_url: str = "https://fred.stlouisfed.org/graph/fredgraph.csv?id=DTB3"
+    # Which source to ask first for the 3-month bill. FRED is the better series
+    # (every business day, one place); yieldwatch answers where FRED is blocked.
+    tbill_sources: list[str] = field(default_factory=lambda: list(TBILL_SOURCES))
     db_path: Path = DEFAULT_DB_PATH
 
     @property
@@ -436,6 +443,25 @@ def load_config(path: str | os.PathLike | None = None) -> Config:
     yield_raw = raw.get("yields") or {}
     if not isinstance(yield_raw, dict):
         raise ConfigError("yields must be a mapping")
+    # The order the bill's two sources are tried in. A typo here would quietly
+    # drop a source, so an unknown name is a hard error.
+    listed_sources = yield_raw.get("tbill_sources")
+    if listed_sources is None:
+        tbill_sources = list(TBILL_SOURCES)
+    elif isinstance(listed_sources, str) or not isinstance(listed_sources, list):
+        raise ConfigError("yields.tbill_sources must be a list")
+    else:
+        tbill_sources = [str(s).strip().lower() for s in listed_sources]
+    if not tbill_sources:
+        raise ConfigError("yields.tbill_sources must name at least one source")
+    unknown = [s for s in tbill_sources if s not in TBILL_SOURCES]
+    if unknown:
+        raise ConfigError(
+            f"yields.tbill_sources: {', '.join(unknown)} is not one of"
+            f" {', '.join(TBILL_SOURCES)}"
+        )
+    if len(set(tbill_sources)) != len(tbill_sources):
+        raise ConfigError("yields.tbill_sources names the same source twice")
     yield_venues: list[YieldVenue] = []
     for i, entry in enumerate(yield_raw.get("venues") or []):
         where = f"yields.venues[{i}]"
@@ -624,5 +650,6 @@ def load_config(path: str | os.PathLike | None = None) -> Config:
         exchange=exchange,
         digest=digest,
         tbill_url=str(yield_raw.get("tbill_url") or Config.tbill_url),
+        tbill_sources=tbill_sources,
         db_path=db_path,
     )

@@ -202,16 +202,19 @@ def _tbill_rows_yieldwatch(cfg: Config) -> list[tuple[str, float]]:
 def _tbill_rows(cfg: Config) -> list[tuple[str, float]]:
     """The 3-month bill as (date, fraction) rows, oldest first.
 
-    FRED is the primary source. It is unreachable from some networks (including
-    GitHub Actions runners), so a fallback source is tried when FRED fails.
+    The sources are tried in the order `yields.tbill_sources` names, so the one
+    that answers from this network is asked first. FRED answers from a home
+    connection and returns nothing from a GitHub runner, where asking it first
+    cost every refresh its full timeout before the fallback ran.
     """
-    try:
-        return _tbill_rows_fred(cfg)
-    except YieldFetchError as exc:
+    reasons: list[str] = []
+    for name in cfg.tbill_sources:
+        read = _tbill_rows_fred if name == "fred" else _tbill_rows_yieldwatch
         try:
-            return _tbill_rows_yieldwatch(cfg)
-        except YieldFetchError as fallback_exc:
-            raise YieldFetchError(f"{exc}; fallback: {fallback_exc}") from None
+            return read(cfg)
+        except YieldFetchError as exc:
+            reasons.append(f"{name}: {exc}")
+    raise YieldFetchError("; ".join(reasons) or "no t-bill source is configured")
 
 
 def _tbill_last_success(store: Store) -> datetime | None:

@@ -6,7 +6,10 @@
 base_currency: USD
 
 schedule:
-  poll_minutes: 15
+  # The GitHub poll runs hourly (`17 * * * *` in monitor-alerts.yml), and this
+  # number has to match it: the digest's staleness note and the apr rule both
+  # read it as the gap between two reads.
+  poll_minutes: 60
   digest_at: "08:00"
   digest_timezone: Europe/London
   quiet_hours: "23:00-07:00"      # only digest-tier alerts wait; `monitor digest` sends them
@@ -65,10 +68,11 @@ thresholds:
   lp_range_warn_fraction: 0.05
   # Pool fee apr collapse (digest tier). Fires when a pool one of your positions
   # sits in falls to half its own 7-day median apr, by at least 0.5 points, and
-  # stays there for 4 consecutive reads (~1h at 15-min polling).
+  # stays there for 2 consecutive reads (~2h at the hourly poll). At four reads
+  # this was a four-hour soak, long enough to report a collapse after it ended.
   lp_apr_drop_fraction: 0.5       # at most half of the 7-day median fee apr
   lp_apr_drop_points: 0.005       # and at least 0.5 percentage points below it
-  lp_apr_hold_reads: 4            # consecutive poll reads before it speaks
+  lp_apr_hold_reads: 2            # consecutive poll reads before it speaks
   # Protocol health, for pools holding a position. tvl is this run's figure
   # against the pool's own 24h-ago read; the price check is the pool's on-chain
   # price (its tick) against the market spot quote.
@@ -178,6 +182,10 @@ digest:
 # actually hold and the better-venue and T-bill rules start comparing.
 yields:
   tbill_url: https://fred.stlouisfed.org/graph/fredgraph.csv?id=DTB3
+  # Which source to ask first for the 3-month bill. FRED answers from a home
+  # connection and returns nothing from a GitHub runner, so the runner asks
+  # yieldwatch first with FRED second. A home run can put fred back in front.
+  tbill_sources: [yieldwatch, fred]
   venues:
     - {name: aave_v3_usdc, chain: base, asset: USDC, stable: true, held: false, pool_id: "7e0661bf-8cf3-45e6-9424-31916d4c7b84"}
     # sUSDS itself has no DefiLlama chart history (the pool answers with an empty
