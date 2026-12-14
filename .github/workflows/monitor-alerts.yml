@@ -24,9 +24,11 @@ on:
 permissions:
   contents: read
 
-# Overlapping polls would read the same state twice and could send twice.
+# Overlapping polls would read the same state twice and could send twice. The
+# digest job shares this group name, because it writes the same database and a
+# cache entry cannot be rewritten: the two take turns instead of racing.
 concurrency:
-  group: monitor-alerts
+  group: monitor-state
   cancel-in-progress: false
 
 jobs:
@@ -72,6 +74,10 @@ jobs:
           # Both are secrets, so a run that prints one prints *** instead.
           MONITOR_WALLET_ADDRESS: ${{ secrets.MONITOR_WALLET_ADDRESS }}
           MONITOR_LP_TOKEN_IDS: ${{ secrets.MONITOR_LP_TOKEN_IDS }}
+          # Optional: an outside check that notices when no run arrives at all,
+          # which is the one failure this workflow cannot report itself. Empty
+          # means no ping is tried.
+          HEARTBEAT_URL: ${{ secrets.HEARTBEAT_URL }}
         # A run whose every send failed exits non-zero, so a broken alert route
         # shows as a red run instead of a quiet one.
         run: PYTHONPATH=src python -m monitor once

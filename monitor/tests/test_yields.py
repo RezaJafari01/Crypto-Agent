@@ -213,6 +213,63 @@ def test_an_old_read_is_fetched_again(cfg, store, monkeypatch):
     assert stamp.startswith(days_ago(1)[:10])
 
 
+def test_the_configured_source_is_asked_first(cfg, store, monkeypatch):
+    """On the runner FRED answers nothing, so asking it first costs the timeout."""
+    cfg.tbill_sources = ["yieldwatch", "fred"]
+    monkeypatch.setattr("monitor.fetch.yields.TBILL_REFRESH_HOURS", 0)
+    asked: list[str] = []
+
+    def yieldwatch(_cfg):
+        asked.append("yieldwatch")
+        return [(days_ago(1)[:10], 0.0411)]
+
+    def fred(_cfg):
+        asked.append("fred")
+        raise YieldFetchError("fredgraph.csv?id=DTB3 unreachable")
+
+    monkeypatch.setattr("monitor.fetch.yields._tbill_rows_yieldwatch", yieldwatch)
+    monkeypatch.setattr("monitor.fetch.yields._tbill_rows_fred", fred)
+
+    rate, _ = fetch_tbill(store, cfg)
+
+    assert rate == 0.0411
+    assert asked == ["yieldwatch"], "the second source must not be asked after a good read"
+
+
+def test_a_dead_first_source_falls_through_to_the_second(cfg, store, monkeypatch):
+    cfg.tbill_sources = ["yieldwatch", "fred"]
+    monkeypatch.setattr("monitor.fetch.yields.TBILL_REFRESH_HOURS", 0)
+
+    def down(_cfg):
+        raise YieldFetchError("yieldwatch answered 503")
+
+    monkeypatch.setattr("monitor.fetch.yields._tbill_rows_yieldwatch", down)
+    monkeypatch.setattr(
+        "monitor.fetch.yields._tbill_rows_fred",
+        lambda _cfg: [(days_ago(1)[:10], 0.0400)],
+    )
+
+    rate, _ = fetch_tbill(store, cfg)
+
+    assert rate == 0.0400
+
+
+def test_both_sources_down_names_both(cfg, store, monkeypatch):
+    cfg.tbill_sources = ["yieldwatch", "fred"]
+    monkeypatch.setattr("monitor.fetch.yields.TBILL_REFRESH_HOURS", 0)
+
+    def down(_cfg):
+        raise YieldFetchError("timed out")
+
+    monkeypatch.setattr("monitor.fetch.yields._tbill_rows_yieldwatch", down)
+    monkeypatch.setattr("monitor.fetch.yields._tbill_rows_fred", down)
+
+    rate, why = fetch_tbill(store, cfg)
+
+    assert rate is None
+    assert "yieldwatch" in why and "fred" in why
+
+
 def test_a_failing_fetch_with_nothing_stored_says_why(cfg, store, monkeypatch):
     def unreachable(_cfg):
         raise YieldFetchError("fredgraph.csv?id=DTB3 unreachable after 3 attempts")
