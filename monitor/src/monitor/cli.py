@@ -672,13 +672,22 @@ def _stats_text(stats: PoolStats | None, as_of: str) -> str:
     )
 
 
+def _short_id(token_id: int) -> str:
+    """Last four digits only: the full id names the position on chain.
+
+    The address mask keeps a head and a tail, but a seven-digit id is too
+    short for that: head and tail would show almost all of it.
+    """
+    return f"…{token_id % 10000:04d}"
+
+
 def _position_line(pos: Position) -> str:
     where = "in range" if pos.in_range else "out of range"
     value = _money(pos.value_usd) if pos.value_usd is not None else "value unavailable"
     fees = f"fees {_money(pos.fees_usd)}" if pos.fees_usd is not None else "fees unavailable"
     held = f" · held by {pos.held_by[:6]}…{pos.held_by[-4:]}" if pos.held_by else ""
     return (
-        f"#{pos.token_id:<9} {pos.pair:<11} {where:<13} {value:>12}  {fees:<17}"
+        f"#{_short_id(pos.token_id):<9} {pos.pair:<11} {where:<13} {value:>12}  {fees:<17}"
         f" tick {pos.tick} · band {pos.tick_lower}…{pos.tick_upper}{held}"
     )
 
