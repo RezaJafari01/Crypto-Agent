@@ -2,8 +2,11 @@
 
 import dataclasses
 
+import pytest
+
 from monitor import cli
 from monitor.fetch import lp
+from monitor.fetch import wallet_events as lp_wallet_events
 from monitor.fetch.lp import Position, short_id
 
 
@@ -71,3 +74,19 @@ def test_an_unvalued_position_is_named_without_its_full_id(position):
     assert len(issues) == 1
     assert issues[0] == "#…2016 not valued: no USD price for CAKE, no USD price for USDT"
     assert "4392016" not in issues[0]
+
+
+def test_a_wallet_log_failure_names_the_position_without_its_full_id(cfg, monkeypatch):
+    # A position whose transfer log fails lands in the poll's "wallet logs
+    # unavailable" line: same public log, so the id is masked there too.
+    def out_of_range(*_args, **_kwargs):
+        raise lp.rpc.RpcError("pruned history unavailable")
+
+    monkeypatch.setattr("monitor.fetch.wallet_events.rpc.logs", out_of_range)
+
+    with pytest.raises(lp_wallet_events.WalletEventsError) as exc:
+        lp_wallet_events.scan(cfg, [4392016], 10, 20)
+
+    message = str(exc.value)
+    assert "#…2016: pruned history unavailable" in message
+    assert "4392016" not in message

@@ -22,6 +22,7 @@ from dataclasses import dataclass
 from ..config import Config
 from ..store import utc_now
 from . import rpc
+from .lp import short_id
 
 SOURCE = "wallet_events"
 NFPM = "0x46A15B0b27311cedF172AB29E4f4766fbE7F4364"      # nonfungible position manager
@@ -155,7 +156,7 @@ def scan(
                 retries,
             )
         except rpc.RpcError as exc:
-            issues.append(f"#{token_id}: {exc}")
+            issues.append(f"#{short_id(token_id)}: {exc}")
             continue
         moves.extend(_move(token_id, row, observed_at) for row in rows)
 
