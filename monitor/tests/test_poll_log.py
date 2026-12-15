@@ -1,6 +1,10 @@
 """The poll log goes into a public Actions run, so it never shows a full id."""
 
+import dataclasses
+
 from monitor import cli
+from monitor.fetch import lp
+from monitor.fetch.lp import Position, short_id
 
 
 def test_position_line_hides_the_full_token_id(position):
@@ -27,5 +31,43 @@ def test_position_line_hides_the_full_token_id(position):
 
 
 def test_short_id_keeps_four_digits_for_short_ids():
-    assert cli._short_id(42) == "…0042"
-    assert cli._short_id(4392016) == "…2016"
+    assert short_id(42) == "…0042"
+    assert short_id(4392016) == "…2016"
+
+
+def test_an_unreadable_position_is_named_without_its_full_id(cfg, monkeypatch):
+    # Two venues, one fails: the poll prints the issue beside the good position.
+    venues = [
+        {"kind": "lp", "token_id": 4392016},
+        {"kind": "lp", "token_id": 4391533},
+    ]
+    cfg = dataclasses.replace(cfg, venues=venues)
+    monkeypatch.setattr(lp.rpc, "endpoint", lambda: "http://rpc.test")
+
+    def read(_cfg, venue, _symbols, _url, _timeout, _retries):
+        if venue["token_id"] == 4392016:
+            raise lp.rpc.RpcError("rpc timeout")
+        return Position(
+            token_id=4391533, pair="CAKE/USDT", pool="0x" + "1" * 40, fee=2500,
+            symbol0="CAKE", symbol1="USDT", tick_lower=6900, tick_upper=10950,
+            tick=4391, liquidity=1, amount0=0.0, amount1=0.0, fees0=0.0, fees1=0.0,
+            observed_at="2026-12-15T00:00:00Z",
+        )
+
+    monkeypatch.setattr(lp, "_read_position", read)
+    positions, issues = lp.fetch_positions(cfg)
+
+    assert [p.token_id for p in positions] == [4391533]
+    assert len(issues) == 1
+    assert issues[0].startswith("#…2016 unavailable as of ")
+    assert "4392016" not in issues[0]
+
+
+def test_an_unvalued_position_is_named_without_its_full_id(position):
+    # No quote for CAKE: apply_prices leaves the value unset and reports why.
+    pos = position(token_id=4392016, symbol0="CAKE", symbol1="USDT")
+    issues = lp.apply_prices([pos], [])
+
+    assert len(issues) == 1
+    assert issues[0] == "#…2016 not valued: no USD price for CAKE, no USD price for USDT"
+    assert "4392016" not in issues[0]
