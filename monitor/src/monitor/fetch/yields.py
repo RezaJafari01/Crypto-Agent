@@ -217,6 +217,25 @@ def _tbill_rows(cfg: Config) -> list[tuple[str, float]]:
     raise YieldFetchError("; ".join(reasons) or "no t-bill source is configured")
 
 
+def latest_tbill(cfg: Config) -> tuple[str, str, float]:
+    """Read the newest 3-month bill value. Returns (source, date, fraction).
+
+    Reads only: no store is opened or written. The live check asks this
+    question so a source that changes its reply is seen before a poll needs it.
+    """
+    reasons: list[str] = []
+    for name in cfg.tbill_sources:
+        read = _tbill_rows_fred if name == "fred" else _tbill_rows_yieldwatch
+        try:
+            rows = read(cfg)
+        except YieldFetchError as exc:
+            reasons.append(f"{name}: {exc}")
+            continue
+        day, rate = rows[-1]
+        return name, day, rate
+    raise YieldFetchError("; ".join(reasons) or "no t-bill source is configured")
+
+
 def _tbill_last_success(store: Store) -> datetime | None:
     """When FRED was last read, or None if it never was.
 
