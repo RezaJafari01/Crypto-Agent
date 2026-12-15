@@ -41,6 +41,15 @@ class LPFetchError(Exception):
     """Raised when no position could be read. Callers report it, never guess."""
 
 
+def short_id(token_id: int) -> str:
+    """Last four digits only: these lines end up in a public Actions log.
+
+    The address mask keeps a head and a tail, but a seven-digit id is too
+    short for that: head and tail would show almost all of it.
+    """
+    return f"…{token_id % 10000:04d}"
+
+
 @dataclass
 class Position:
     token_id: int
@@ -248,7 +257,7 @@ def fetch_positions(cfg: Config) -> tuple[list[Position], list[str]]:
         try:
             positions.append(_read_position(cfg, venue, symbols, url, timeout, retries))
         except rpc.RpcError as exc:
-            issues.append(f"#{venue.get('token_id')} unavailable as of {utc_now()}: {exc}")
+            issues.append(f"#{short_id(int(venue['token_id']))} unavailable as of {utc_now()}: {exc}")
         except LPFetchError as exc:
             issues.append(str(exc))
 
@@ -275,7 +284,7 @@ def apply_prices(positions: list[Position], quotes: list) -> list[str]:
                 missing.append("token1 not in config tokens")
             elif quote1 is None:
                 missing.append(f"no USD price for {pos.symbol1}")
-            issues.append(f"#{pos.token_id} not valued: " + ", ".join(missing))
+            issues.append(f"#{short_id(pos.token_id)} not valued: " + ", ".join(missing))
             continue  # value_usd stays None: no zero, no guess
         pos.value_usd = pos.amount0 * quote0.price + pos.amount1 * quote1.price
         pos.fees_usd = pos.fees0 * quote0.price + pos.fees1 * quote1.price
