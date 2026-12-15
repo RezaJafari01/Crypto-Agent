@@ -8,8 +8,10 @@ from __future__ import annotations
 
 from datetime import timedelta
 
+import pytest
+
 from monitor.config import YieldVenue
-from monitor.fetch.yields import YieldFetchError, YieldRead, fetch_tbill
+from monitor.fetch.yields import YieldFetchError, YieldRead, fetch_tbill, latest_tbill
 from monitor.rules import (
     RULE_BELOW_TBILL,
     RULE_BETTER_VENUE,
@@ -280,3 +282,41 @@ def test_a_failing_fetch_with_nothing_stored_says_why(cfg, store, monkeypatch):
 
     assert rate is None
     assert "unreachable" in why
+
+
+# ------------------------------------------------- the live check's read
+def test_latest_tbill_names_the_first_source_that_answers(cfg, monkeypatch):
+    cfg.tbill_sources = ["yieldwatch", "fred"]
+    asked: list[str] = []
+
+    def down(_cfg):
+        asked.append("yieldwatch")
+        raise YieldFetchError("503")
+
+    def ok(_cfg):
+        asked.append("fred")
+        return [("2026-12-11", 0.038), ("2026-12-12", 0.0385)]
+
+    monkeypatch.setattr("monitor.fetch.yields._tbill_rows_yieldwatch", down)
+    monkeypatch.setattr("monitor.fetch.yields._tbill_rows_fred", ok)
+
+    source, day, rate = latest_tbill(cfg)
+
+    assert asked == ["yieldwatch", "fred"]
+    assert (source, day, rate) == ("fred", "2026-12-12", 0.0385)
+
+
+def test_latest_tbill_reports_every_source_when_all_fail(cfg, monkeypatch):
+    cfg.tbill_sources = ["yieldwatch", "fred"]
+
+    def down(_cfg):
+        raise YieldFetchError("timed out")
+
+    monkeypatch.setattr("monitor.fetch.yields._tbill_rows_yieldwatch", down)
+    monkeypatch.setattr("monitor.fetch.yields._tbill_rows_fred", down)
+
+    with pytest.raises(YieldFetchError) as exc:
+        latest_tbill(cfg)
+
+    assert "yieldwatch: timed out" in str(exc.value)
+    assert "fred: timed out" in str(exc.value)

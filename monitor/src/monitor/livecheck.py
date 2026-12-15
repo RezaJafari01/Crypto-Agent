@@ -5,10 +5,11 @@ is also its blind spot. A provider that changes the shape of its reply leaves
 every test green while the monitor reads nothing, and the heartbeat only says
 the run is alive, not that its reads came back.
 
-This module asks the four live sources the monitor cannot work without —
+This module asks the six live sources the monitor cannot work without —
 DefiLlama for prices, a BSC node for the chain head, the separate node that
-serves log queries for the approval watch, and Telegram's getMe for the alert
-route — and fails when one stops answering in the shape the code expects. One
+serves log queries for the approval watch, Telegram's getMe for the alert
+route, the 3-month bill's sources, and the chain read of every lp position —
+and fails when one stops answering in the shape the code expects. One
 exception is a price that one token does not get: that is a warning, not a
 failure, so a delisted token cannot keep the job red. It only reads: no key
 moves, no message is sent, nothing is stored.
@@ -27,8 +28,10 @@ import requests
 
 from .config import Config, ConfigError, load_config
 from .fetch import rpc, wallet_events
+from .fetch.lp import LPFetchError, fetch_positions
 from .fetch.prices import PriceFetchError, fetch_prices
 from .fetch.wallet_events import APPROVAL_TOPIC
+from .fetch.yields import YieldFetchError, latest_tbill
 
 USER_AGENT = "crypto-monitor/0.2 (read-only)"
 TELEGRAM_API = "https://api.telegram.org"
@@ -117,6 +120,44 @@ def check_wallet_logs(cfg: Config) -> Check:
     return "ok", f"{len(rows)} {token.symbol} approval logs in 64 blocks below {head}"
 
 
+def check_tbill(cfg: Config) -> Check:
+    """Read the 3-month bill from the first source that answers, storing nothing.
+
+    When the first configured source fails and the next one answers, the read
+    works but the order did not: that is a warning, so a quiet fallback shows
+    on the run page before it hides a worse break.
+    """
+    try:
+        source, day, rate = latest_tbill(cfg)
+    except YieldFetchError as exc:
+        return "fail", f"t-bill failed: {exc}"
+    got = f"3-month bill {rate * 100:.2f}% for {day} from {source}"
+    first = cfg.tbill_sources[0]
+    if source != first:
+        return "warn", f"{got}; {first} was tried first and did not answer"
+    return "ok", got
+
+
+def check_positions(cfg: Config) -> Check:
+    """Read every lp position from the chain: one position per lp venue.
+
+    A short count means a venue did not answer, and the poll would print a gap
+    instead of a position. The failure detail carries the masked issue lines;
+    no full token id is ever printed here.
+    """
+    venues = [v for v in cfg.venues if str(v.get("kind", "")).lower() == "lp"]
+    if not venues:
+        return "skip", "not checked: no lp venue in config"
+    try:
+        positions, issues = fetch_positions(cfg)
+    except LPFetchError as exc:
+        return "fail", f"lp read failed: {exc}"
+    if len(positions) != len(venues):
+        why = "; ".join(issues) or "no issue was reported"
+        return "fail", f"{len(positions)} of {len(venues)} lp positions read: {why}"
+    return "ok", f"{len(positions)} of {len(venues)} lp positions read"
+
+
 def check_telegram() -> Check:
     """getMe proves the token and the API host still work, without sending.
 
@@ -160,6 +201,8 @@ def main() -> int:
         ("prices", check_prices(cfg)),
         ("bsc rpc", check_rpc()),
         ("wallet logs", check_wallet_logs(cfg)),
+        ("t-bill", check_tbill(cfg)),
+        ("lp positions", check_positions(cfg)),
         ("telegram", check_telegram()),
     ]
 

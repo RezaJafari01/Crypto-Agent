@@ -103,3 +103,13 @@ def test_the_two_jobs_that_share_a_database_do_not_run_at_once():
         for name in ("monitor-alerts.yml", "monitor-digest.yml")
     }
     assert len(set(groups.values())) == 1, groups
+
+
+def test_the_live_check_stays_out_of_pull_request_checks():
+    """A slow public endpoint must never block a merge, so no PR trigger."""
+    wf = workflow("monitor-live-check.yml")
+    triggers = wf.get("on", wf.get(True, {}))   # YAML reads a bare `on` as True
+    assert "pull_request" not in triggers
+    assert "pull_request_target" not in triggers
+    assert "schedule" in triggers
+    assert "workflow_dispatch" in triggers
