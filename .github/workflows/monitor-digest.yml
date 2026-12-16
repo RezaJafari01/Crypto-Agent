@@ -1,6 +1,8 @@
 name: monitor digest
 
-# The daily digest, on GitHub's scheduler beside the poll.
+# The daily digest, started by the Cloudflare Worker in cron-worker/ instead of
+# GitHub's scheduler. The Worker's `7 * * * *` (UTC) trigger calls
+# workflow_dispatch here; a manual run works too.
 #
 # Why this job exists: `monitor once` holds a digest-tier alert when it falls in
 # quiet hours (23:00-07:00 London) or when the hourly send cap is reached, and
@@ -9,14 +11,12 @@ name: monitor digest
 # writes them and nothing ever reads them.
 #
 # The cron is hourly on purpose. `digest_at` is a local wall-clock time in a zone
-# that moves with daylight saving, and GitHub's cron is UTC, so a fixed UTC hour
+# that moves with daylight saving, and the cron is UTC, so a fixed UTC hour
 # would be an hour wrong for half the year. Instead the job starts every hour and
 # `--if-due` decides: it sends only when that zone's clock is past `digest_at`
 # and no digest left in the last 20 hours. A dropped slot then costs an hour, not
 # the day.
 on:
-  schedule:
-    - cron: "7 * * * *"
   workflow_dispatch:
 
 permissions:

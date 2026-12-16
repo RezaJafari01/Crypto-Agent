@@ -1,6 +1,9 @@
 name: monitor alerts
 
-# The alert poll, on GitHub's scheduler instead of a machine of your own.
+# The alert poll, started by the Cloudflare Worker in cron-worker/ instead of
+# GitHub's scheduler. GitHub's schedule drops and delays runs on this repo, so
+# the Worker's `17 * * * *` (UTC) trigger calls workflow_dispatch here. A
+# manual run through workflow_dispatch works too.
 #
 # This runs `monitor once`, the same command monitor/deploy/crontab runs every
 # 15 minutes: fetch, evaluate the rules, send what fired, store the snapshot.
@@ -12,13 +15,9 @@ name: monitor alerts
 # Telegram values are repository secrets. They are handed to the step as
 # environment variables, which is where notify.py reads them; no file holds them.
 #
-# Two limits are GitHub's, not the monitor's:
-# - A schedule is best effort. Under load, a run can start late or be dropped.
-# - A private repository counts every minute of every run against its monthly
-#   allowance. 96 runs a day is a lot of them; see the note at the bottom.
+# A private repository counts every minute of every run against its monthly
+# allowance. 96 runs a day is a lot of them; see the note at the bottom.
 on:
-  schedule:
-    - cron: "17 * * * *"
   workflow_dispatch:
 
 permissions:
@@ -98,6 +97,5 @@ jobs:
 # the rules shortens with the interval: lp_apr_hold_reads: 4 is written as about
 # an hour of 15-minute reads, so hourly reads make it four hours.
 #
-# A schedule also stops once the repository has had no activity for 60 days, and
-# GitHub sends a warning mail before it does. Any push, including a commit that
-# only touches this comment, starts it again.
+# The cron lives in cron-worker/wrangler.toml and cron-worker/src/index.js.
+# Update both, and keep schedule.poll_minutes in monitor/config.yaml in step.
