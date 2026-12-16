@@ -187,7 +187,7 @@ yields:
   # yieldwatch first with FRED second. A home run can put fred back in front.
   tbill_sources: [yieldwatch, fred]
   venues:
-    - {name: aave_v3_usdc, chain: base, asset: USDC, stable: true, held: false, pool_id: "7e0661bf-8cf3-45e6-9424-31916d4c7b84"}
+    - {name: aave_v3_usdc, chain: base, asset: USDC, stable: true, held: true, pool_id: "7e0661bf-8cf3-45e6-9424-31916d4c7b84"}
     # sUSDS itself has no DefiLlama chart history (the pool answers with an empty
     # series), so the savings-rate benchmark is Spark's savings USDC, which does.
     - {name: spark_savings_usdc, chain: ethereum, asset: USDC, stable: true, held: false, pool_id: "c5c74dd1-995c-4445-9d84-3e710bad7d52"}
