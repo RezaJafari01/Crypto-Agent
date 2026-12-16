@@ -88,13 +88,34 @@ def test_the_digest_job_is_the_one_that_sends_the_digest():
     assert all("--if-due" in cmd for cmd in digest)
 
 
-def test_the_digest_job_restores_the_same_database_the_poll_saves():
-    """One prefix for both, or the digest reads a database the poll never wrote."""
-    poll = text("monitor-alerts.yml")
-    digest = text("monitor-digest.yml")
-    for body in (poll, digest):
-        assert "restore-keys: |\n            monitor-db-" in body
-        assert "key: monitor-db-${{ github.run_id }}-${{ github.run_attempt }}" in body
+def test_the_state_cache_chain_is_restore_then_run_then_save():
+    """A broken chain (wrong path, prefix or save step) resets the rule state."""
+    path = "monitor/data/monitor.db"
+    prefix = "monitor-db-"
+    key = "monitor-db-${{ github.run_id }}-${{ github.run_attempt }}"
+    for name in ("monitor-alerts.yml", "monitor-digest.yml"):
+        jobs = workflow(name)["jobs"]
+        assert len(jobs) == 1, name
+        steps = next(iter(jobs.values()))["steps"]
+        restore_at = next(
+            i for i, s in enumerate(steps)
+            if str(s.get("uses", "")).startswith("actions/cache/restore@")
+        )
+        save_at = next(
+            i for i, s in enumerate(steps)
+            if str(s.get("uses", "")).startswith("actions/cache/save@")
+        )
+        run_at = next(i for i, s in enumerate(steps) if isinstance(s.get("run"), str))
+        assert restore_at < run_at < save_at, name
+        restore, save = steps[restore_at], steps[save_at]
+        assert restore["with"]["path"] == path, name
+        assert save["with"]["path"] == path, name
+        assert restore["with"]["restore-keys"].strip() == prefix, name
+        assert restore["with"]["key"] == key, name
+        assert save["with"]["key"] == key, name
+        condition = str(save.get("if", ""))
+        assert "always()" in condition, name
+        assert f"hashFiles('{path}')" in condition, name
 
 
 def test_the_two_jobs_that_share_a_database_do_not_run_at_once():

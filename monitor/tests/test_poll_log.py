@@ -8,6 +8,7 @@ from monitor import cli
 from monitor.fetch import lp
 from monitor.fetch import wallet_events as lp_wallet_events
 from monitor.fetch.lp import Position, short_id
+from monitor.store import utc_now
 
 
 def test_position_line_hides_the_full_token_id(position):
@@ -74,6 +75,29 @@ def test_an_unvalued_position_is_named_without_its_full_id(position):
     assert len(issues) == 1
     assert issues[0] == "#…2016 not valued: no USD price for CAKE, no USD price for USDT"
     assert "4392016" not in issues[0]
+
+
+def test_the_poll_log_names_the_age_of_the_restored_database(store, capsys):
+    cli._report_state_age(store)
+    assert "state       empty database" in capsys.readouterr().out
+
+    store.mark_success("defillama")
+    store.conn.execute(
+        "UPDATE fetch_status SET updated_at='2026-01-01T00:00:00Z'"
+    )
+    store.conn.commit()
+    cli._report_state_age(store)
+    line = capsys.readouterr().out
+    assert "state       restored database last written" in line
+    assert "2026-01-01T00:00:00Z" in line
+    assert "h ago" in line
+
+    # A newer write in another state table wins over the old fetch_status row.
+    store.record_snapshot("portfolio", "total_value_usd", 615.36, "USD", utc_now())
+    cli._report_state_age(store)
+    line = capsys.readouterr().out
+    assert "2026-01-01T00:00:00Z" not in line
+    assert "0.0h ago" in line
 
 
 def test_a_wallet_log_failure_names_the_position_without_its_full_id(cfg, monkeypatch):

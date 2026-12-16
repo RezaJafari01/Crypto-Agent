@@ -36,6 +36,8 @@ MAX_SENTENCES = 8
 # A pending block range stays on record this long: long enough for the next
 # daily digest to name it, short enough not to nag.
 GAP_REPORT_HOURS = 26
+# The poll's own markers: when it last ran, and the last gap between runs.
+POLL_SOURCE = "poll"
 
 # A figure, with the minus in front of it when the minus is a sign. A hyphen
 # joining two figures ("4.21-4.22") is punctuation, not a sign, so it stays out.
@@ -53,7 +55,7 @@ class ModelUnavailable(Exception):
 
 @dataclass
 class Fact:
-    kind: str        # portfolio | position | lp_count | lp_total | lp_largest | yield | tbill | gas | pending
+    kind: str        # portfolio | position | lp_count | lp_total | lp_largest | yield | tbill | gas | pending | run_gap
     label: str
     text: str        # formatted for a sentence, e.g. "$611.87"
     value: float
@@ -159,7 +161,11 @@ def collect_facts(cfg: Config, store: Store) -> list[Fact]:
     # sampling would otherwise read exactly like a quiet, healthy account. Two
     # poll intervals of silence is a gap rather than a schedule, and it is stated
     # once, with the row that proves it, instead of left for the reader to notice.
-    newest = store.conn.execute("SELECT MAX(time) AS t FROM snapshots").fetchone()["t"]
+    # The poll's own last_run marker is written at start even when every read
+    # fails, so it must not count as a reading here.
+    newest = store.conn.execute(
+        "SELECT MAX(time) AS t FROM snapshots WHERE source!=?", (POLL_SOURCE,)
+    ).fetchone()["t"]
     if newest:
         idle = parse_iso(utc_now()) - parse_iso(newest)
         if idle > timedelta(minutes=2 * cfg.schedule.poll_minutes):
@@ -167,6 +173,21 @@ def collect_facts(cfg: Config, store: Store) -> list[Fact]:
                 Fact("stalled", "how long the monitor has been silent",
                      f"nothing has been read since {newest}, {idle.total_seconds() / 3600:.1f}h ago",
                      idle.total_seconds() / 3600, "HOURS")
+            )
+
+    # A gap between poll runs leaves a hole the newest row cannot show: once a
+    # fresh run lands, the stored rows look continuous again. The poll keeps the
+    # last gap with its start and length, and the digest names it while recent.
+    gap_row = store.latest_snapshot("run_gap", source=POLL_SOURCE)
+    if gap_row is not None:
+        start = parse_iso(gap_row["time"])
+        hours = float(gap_row["value"])
+        end = start + timedelta(hours=hours)
+        if parse_iso(utc_now()) - end <= timedelta(hours=GAP_REPORT_HOURS):
+            facts.append(
+                Fact("run_gap", "time missed between poll runs",
+                     f"{hours:.1f}h passed between runs, {gap_row['time']} to"
+                     f" {iso(end)}", hours, "HOURS", gap_row["time"])
             )
 
     for venue in cfg.yield_venues:
@@ -231,6 +252,10 @@ def templated_summary(cfg: Config, facts: list[Fact], gaps: list[str]) -> str:
     stale = _fact("stalled", facts)
     if stale is not None:
         sentences.append(f"The monitor has been silent: {stale.text}.")
+
+    missed = _fact("run_gap", facts)
+    if missed is not None:
+        sentences.append(f"The monitor missed runs: {missed.text}.")
 
     count = _fact("lp_count", facts)
     combined = _fact("lp_total", facts)
