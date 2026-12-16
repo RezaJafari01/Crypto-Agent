@@ -88,18 +88,11 @@ def test_the_digest_job_is_the_one_that_sends_the_digest():
     assert all("--if-due" in cmd for cmd in digest)
 
 
-def test_the_digest_job_restores_the_same_database_the_poll_saves():
-    """One prefix for both, or the digest reads a database the poll never wrote."""
-    poll = text("monitor-alerts.yml")
-    digest = text("monitor-digest.yml")
-    for body in (poll, digest):
-        assert "restore-keys: |\n            monitor-db-" in body
-        assert "key: monitor-db-${{ github.run_id }}-${{ github.run_attempt }}" in body
-
-
 def test_the_state_cache_chain_is_restore_then_run_then_save():
-    """A broken chain (wrong path, wrong prefix, save skipped) resets rules."""
+    """A broken chain (wrong path, prefix or save step) resets the rule state."""
     path = "monitor/data/monitor.db"
+    prefix = "monitor-db-"
+    key = "monitor-db-${{ github.run_id }}-${{ github.run_attempt }}"
     for name in ("monitor-alerts.yml", "monitor-digest.yml"):
         jobs = workflow(name)["jobs"]
         assert len(jobs) == 1, name
@@ -117,11 +110,9 @@ def test_the_state_cache_chain_is_restore_then_run_then_save():
         restore, save = steps[restore_at], steps[save_at]
         assert restore["with"]["path"] == path, name
         assert save["with"]["path"] == path, name
-        prefix = restore["with"]["restore-keys"].strip()
-        assert prefix.endswith("-"), name
-        assert restore["with"]["key"].startswith(prefix), name
-        assert save["with"]["key"].startswith(prefix), name
-        assert restore["with"]["key"] == save["with"]["key"], name
+        assert restore["with"]["restore-keys"].strip() == prefix, name
+        assert restore["with"]["key"] == key, name
+        assert save["with"]["key"] == key, name
         condition = str(save.get("if", ""))
         assert "always()" in condition, name
         assert f"hashFiles('{path}')" in condition, name
