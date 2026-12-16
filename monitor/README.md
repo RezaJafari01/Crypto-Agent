@@ -246,6 +246,11 @@ A plain ping therefore means that run got every read it asked for, so a green
 check is evidence the numbers in the log are complete — not that they are fresh:
 they are as old as that run, up to one poll interval.
 
+Every poll also stores when it last ran. When the gap since the previous run
+is longer than two poll intervals, `logs/poll.log` prints a `gap` line with
+the previous run's time, and the next digest says how long the gap lasted and
+between which two times. A gap older than 26 hours after it ended is dropped.
+
 A run is also killed if it wedges. Both jobs in `deploy/crontab` — the 15-minute
 poll and the 08:00 digest — run under `timeout -k 10 300`, because a poll takes
 about 20 seconds and a run that outlives five minutes is hung; supercronic counts

@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 from . import __version__, heartbeat, positionstate
 from .config import MONITOR_DIR, SECRET_KEY_RE, Config, ConfigError, load_config
 from .digest import (
+    POLL_SOURCE,
     collect_facts,
     compose,
     first_fired,
@@ -219,9 +220,43 @@ def _report_state_age(store: Store) -> None:
     print(f"state       restored database last written {age:.1f}h ago ({last})")
 
 
+# A poll that did not run for longer than this many intervals left a gap in
+# the record: the schedule dropped runs or the runner was down.
+RUN_GAP_FACTOR = 2
+
+
+def _check_run_gap(cfg: Config, store: Store) -> None:
+    """Detect a gap since the previous poll, report it, and mark this run.
+
+    Every poll stores `last_run`. A gap longer than `RUN_GAP_FACTOR` poll
+    intervals means runs were missed, so the log says so and `run_gap` keeps the
+    gap's start and length for the digest. The first run has no previous marker
+    and stays quiet.
+    """
+    now = utc_now()
+    previous = store.latest_snapshot("last_run", source=POLL_SOURCE)
+    if previous is not None:
+        gap = parse_iso(now) - parse_iso(previous["time"])
+        interval = timedelta(minutes=cfg.schedule.poll_minutes)
+        if gap > RUN_GAP_FACTOR * interval:
+            hours = gap.total_seconds() / 3600
+            print(
+                f"gap         {hours:.1f}h since the last run at"
+                f" {previous['time']} (expected every"
+                f" {cfg.schedule.poll_minutes} min)"
+            )
+            # The marker's time is the gap's start and its value its length, so
+            # the digest can name both ends without a second row.
+            store.replace_snapshot(
+                POLL_SOURCE, "run_gap", hours, "HOURS", previous["time"]
+            )
+    store.replace_snapshot(POLL_SOURCE, "last_run", 1, "STAMP", now)
+
+
 def cmd_once(cfg: Config) -> int:
     with _open(cfg) as store:
         _report_state_age(store)
+        _check_run_gap(cfg, store)
         _ensure_portfolio_basis(store)
 
         quotes = []
