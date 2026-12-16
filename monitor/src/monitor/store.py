@@ -182,6 +182,23 @@ class Store:
             )
         return cur.fetchone()
 
+    def last_written(self) -> str | None:
+        """When the newest row in this database was written, or None if it is empty.
+
+        The poll prints this age at start so a broken cache chain is visible in
+        the log: a fresh runner whose restore found nothing shows an empty
+        database, and a stale restore shows how old the state it runs on is.
+        """
+        row = self.conn.execute(
+            "SELECT MAX(t) AS t FROM ("
+            " SELECT MAX(recorded_at) AS t FROM snapshots"
+            " UNION ALL SELECT MAX(updated_at) FROM fetch_status"
+            " UNION ALL SELECT MAX(time) FROM alerts"
+            " UNION ALL SELECT MAX(at) FROM sends"
+            " UNION ALL SELECT MAX(last_fired) FROM rule_state)"
+        ).fetchone()
+        return row["t"] if row and row["t"] else None
+
     def snapshot_count(self, source: str | None = None) -> int:
         if source:
             row = self.conn.execute(

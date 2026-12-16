@@ -209,8 +209,19 @@ def _retry_failed(
     return sent, failed
 
 
+def _report_state_age(store: Store) -> None:
+    """Say how old the state this run starts from is, so a cache miss shows up."""
+    last = store.last_written()
+    if last is None:
+        print("state       empty database (first run, or the cache restore found nothing)")
+        return
+    age = (parse_iso(utc_now()) - parse_iso(last)).total_seconds() / 3600
+    print(f"state       restored database last written {age:.1f}h ago ({last})")
+
+
 def cmd_once(cfg: Config) -> int:
     with _open(cfg) as store:
+        _report_state_age(store)
         _ensure_portfolio_basis(store)
 
         quotes = []

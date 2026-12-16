@@ -76,6 +76,22 @@ def test_an_unvalued_position_is_named_without_its_full_id(position):
     assert "4392016" not in issues[0]
 
 
+def test_the_poll_log_names_the_age_of_the_restored_database(store, capsys):
+    cli._report_state_age(store)
+    assert "state       empty database" in capsys.readouterr().out
+
+    store.mark_success("defillama")
+    store.conn.execute(
+        "UPDATE fetch_status SET updated_at='2026-01-01T00:00:00Z'"
+    )
+    store.conn.commit()
+    cli._report_state_age(store)
+    line = capsys.readouterr().out
+    assert "state       restored database last written" in line
+    assert "2026-01-01T00:00:00Z" in line
+    assert "h ago" in line
+
+
 def test_a_wallet_log_failure_names_the_position_without_its_full_id(cfg, monkeypatch):
     # A position whose transfer log fails lands in the poll's "wallet logs
     # unavailable" line: same public log, so the id is masked there too.

@@ -97,6 +97,36 @@ def test_the_digest_job_restores_the_same_database_the_poll_saves():
         assert "key: monitor-db-${{ github.run_id }}-${{ github.run_attempt }}" in body
 
 
+def test_the_state_cache_chain_is_restore_then_run_then_save():
+    """A broken chain (wrong path, wrong prefix, save skipped) resets rules."""
+    path = "monitor/data/monitor.db"
+    for name in ("monitor-alerts.yml", "monitor-digest.yml"):
+        jobs = workflow(name)["jobs"]
+        assert len(jobs) == 1, name
+        steps = next(iter(jobs.values()))["steps"]
+        restore_at = next(
+            i for i, s in enumerate(steps)
+            if str(s.get("uses", "")).startswith("actions/cache/restore@")
+        )
+        save_at = next(
+            i for i, s in enumerate(steps)
+            if str(s.get("uses", "")).startswith("actions/cache/save@")
+        )
+        run_at = next(i for i, s in enumerate(steps) if isinstance(s.get("run"), str))
+        assert restore_at < run_at < save_at, name
+        restore, save = steps[restore_at], steps[save_at]
+        assert restore["with"]["path"] == path, name
+        assert save["with"]["path"] == path, name
+        prefix = restore["with"]["restore-keys"].strip()
+        assert prefix.endswith("-"), name
+        assert restore["with"]["key"].startswith(prefix), name
+        assert save["with"]["key"].startswith(prefix), name
+        assert restore["with"]["key"] == save["with"]["key"], name
+        condition = str(save.get("if", ""))
+        assert "always()" in condition, name
+        assert f"hashFiles('{path}')" in condition, name
+
+
 def test_the_two_jobs_that_share_a_database_do_not_run_at_once():
     groups = {
         name: workflow(name)["concurrency"]["group"]
