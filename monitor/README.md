@@ -27,6 +27,34 @@ secrets in GitHub Actions. A count that does not match the venues is a hard
 error, so an id cannot land on the wrong position. Neither value is a key: the
 program still never asks for a seed phrase or a private key.
 
+## Schedule (Cloudflare Worker cron)
+
+GitHub's `schedule` trigger drops and delays runs on this repository, so the
+clock is a Cloudflare Worker in `cron-worker/`. It has two cron triggers (UTC):
+
+* `17 * * * *` dispatches `monitor-alerts.yml` (`monitor once`).
+* `7 * * * *` dispatches `monitor-digest.yml` (`monitor digest --if-due`).
+
+Both workflows keep `workflow_dispatch` and have no `schedule` trigger, so only
+the Worker starts them. They still hold the Telegram and wallet secrets; the
+Worker holds only a GitHub token.
+
+The Worker needs one secret, `GITHUB_TOKEN`: a fine-grained personal access
+token for `RezaJafari01/Crypto-Agent` with "Actions: read and write", so it can
+call `workflow_dispatch`. Add it in the Cloudflare dashboard under Workers &
+Pages → `crypto-monitor-cron` → Settings → Variables and Secrets, or with
+`wrangler secret put GITHUB_TOKEN` from `cron-worker/`. Never put the token in a
+file or in `wrangler.toml`.
+
+Deploy or update the Worker from `cron-worker/`:
+
+    npx wrangler deploy
+    npx wrangler secret put GITHUB_TOKEN   # once
+
+The live check stays on GitHub's `schedule`: it is read-only and slow, and no
+poll or digest depends on it. Worker tests run from the repo root with
+`node --test cron-worker/test.mjs`.
+
 ## Alerts
 
 Alerts go to one Telegram chat. `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` in

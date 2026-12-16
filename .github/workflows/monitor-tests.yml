@@ -33,3 +33,6 @@ jobs:
         run: pip install -r requirements.txt -r requirements-dev.txt
       - name: Run the test suite
         run: PYTHONPATH=src python -m pytest tests/ -q
+      - name: Run the cron worker tests
+        working-directory: .
+        run: node --test cron-worker/test.mjs

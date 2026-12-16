@@ -126,6 +126,15 @@ def test_the_two_jobs_that_share_a_database_do_not_run_at_once():
     assert len(set(groups.values())) == 1, groups
 
 
+def test_the_external_worker_owns_the_poll_and_digest_clock():
+    """GitHub's schedule drops runs here, so the Worker dispatches these two."""
+    for name in ("monitor-alerts.yml", "monitor-digest.yml"):
+        wf = workflow(name)
+        triggers = wf.get("on", wf.get(True, {}))
+        assert "workflow_dispatch" in triggers, name
+        assert "schedule" not in triggers, name
+
+
 def test_the_live_check_stays_out_of_pull_request_checks():
     """A slow public endpoint must never block a merge, so no PR trigger."""
     wf = workflow("monitor-live-check.yml")

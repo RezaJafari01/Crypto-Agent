@@ -1,0 +1,11 @@
+name = "crypto-monitor-cron"
+main = "src/index.js"
+compatibility_date = "2026-12-16"
+
+# Times are UTC. Keep these in sync with WORKFLOWS in src/index.js:
+# 17 -> monitor-alerts.yml, 7 -> monitor-digest.yml.
+[triggers]
+crons = [
+  "17 * * * *",
+  "7 * * * *",
+]

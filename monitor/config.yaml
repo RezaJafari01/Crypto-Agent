@@ -6,9 +6,10 @@
 base_currency: USD
 
 schedule:
-  # The GitHub poll runs hourly (`17 * * * *` in monitor-alerts.yml), and this
-  # number has to match it: the digest's staleness note and the apr rule both
-  # read it as the gap between two reads.
+  # The Cloudflare Worker in cron-worker/ starts the poll hourly
+  # (`17 * * * *` in cron-worker/wrangler.toml), and this number has to match
+  # it: the digest's staleness note and the apr rule both read it as the gap
+  # between two reads.
   poll_minutes: 60
   digest_at: "08:00"
   digest_timezone: Europe/London
