@@ -183,9 +183,13 @@ more chances).
 `eth_getLogs` query, not a limit on how much is read. A longer gap is caught up
 in consecutive chunks of that size, and the boundary is stored after each
 chunk, so a long outage is read rather than clamped away. One poll reads at most
-30 chunks, or 300,000 blocks at this lookback, enough for a multi-day backlog to
-catch up in about two hourly polls instead of growing faster than it drains. If
-the backlog is larger, the blocks left are counted as pending, named in
+10 chunks, or 100,000 blocks at this lookback. Each chunk sends one `eth_getLogs`
+request per watched token contract and per position id — 11 requests with the
+current config — so one poll sends at most 110 log requests instead of the 330 a
+30-chunk cap allowed. At about 0.45 s per block that is roughly 12 hours of
+chain per poll, so a day's backlog catches up in about two hourly polls and a
+week's in about 15. If the backlog is larger, the blocks left are counted as
+pending, named in
 `logs/poll.log`, reported by the heartbeat, and named in the next digest's
 unavailable sentence. The next poll
 continues at the first unread block. A chunk that fails records the failure

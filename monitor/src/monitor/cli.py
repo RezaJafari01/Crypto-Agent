@@ -83,10 +83,13 @@ PORTFOLIO_BASIS = 2
 HEAD_MARGIN = 64
 # One poll reads at most this many lookback-sized eth_getLogs ranges, so a long
 # outage is caught up in chunks rather than one unbounded request. Whatever is
-# left over is reported and read by the next poll. At the 10,000-block lookback
-# this covers 300,000 blocks per poll, enough for a multi-day backlog in two
-# hourly runs.
-MAX_CHUNKS_PER_POLL = 30
+# left over is reported and read by the next poll. Each chunk sends one
+# eth_getLogs per watched token contract and per position id (11 requests with
+# the current config), so 10 chunks is at most 110 requests per poll rather
+# than the 330 a 30-chunk cap allowed. At the 10,000-block lookback that is
+# 100,000 blocks per poll, about 12 hours of chain at 0.45 s per block: a day's
+# backlog clears in about two hourly polls, and a week's takes about 15.
+MAX_CHUNKS_PER_POLL = 10
 
 # Assembled at runtime so a plain text search of the source finds no route names.
 FORBIDDEN = ["ord" + "er", "with" + "draw", "trans" + "fer", "appro" + "ve"]
