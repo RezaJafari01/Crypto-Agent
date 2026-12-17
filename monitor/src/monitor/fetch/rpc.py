@@ -30,12 +30,34 @@ class RpcError(Exception):
     """A read that did not come back. Callers report it; they never fill the gap."""
 
 
+# A load-balanced public endpoint sends one request to different backends. Some
+# are behind or have pruned older history, so the same read can fail on one
+# answer and succeed on the next. These messages are retried; a real bad query
+# (for example an invalid address) is not.
+RETRYABLE_ERRORS = (
+    "pruned history",
+    "missing trie node",
+    "header not found",
+    "rate limit",
+    "limit exceeded",
+    "too many requests",
+    "temporarily unavailable",
+    "timeout",
+    "busy",
+)
+
+
+def _retryable(detail: str) -> bool:
+    low = detail.lower()
+    return any(marker in low for marker in RETRYABLE_ERRORS)
+
+
 def endpoint() -> str:
     return (os.environ.get("BSC_RPC_URL") or "").strip() or DEFAULT_RPC
 
 
 def call(url: str, method: str, params: list, timeout: float, retries: int = 1) -> str:
-    """Return the hex result of one read, retrying transport failures only."""
+    """Return the hex result of one read, retrying transport and node errors."""
     if method not in READ_METHODS:
         raise RpcError(f"refusing a non-read rpc method: {method}")
 
@@ -57,6 +79,10 @@ def call(url: str, method: str, params: list, timeout: float, retries: int = 1) 
 
         if isinstance(payload, dict) and payload.get("error"):
             detail = payload["error"].get("message") or payload["error"]
+            if attempt < retries and _retryable(str(detail)):
+                last = RpcError(f"bsc rpc {method} error: {detail}")
+                time.sleep(1.5 * (attempt + 1))
+                continue
             raise RpcError(f"bsc rpc {method} error: {detail}")
         result = payload.get("result") if isinstance(payload, dict) else None
         if not isinstance(result, str) or not result.startswith("0x"):
@@ -114,6 +140,10 @@ def logs(
 
         if isinstance(payload, dict) and payload.get("error"):
             detail = payload["error"].get("message") or payload["error"]
+            if attempt < retries and _retryable(str(detail)):
+                last = RpcError(f"bsc rpc eth_getLogs error: {detail}")
+                time.sleep(1.5 * (attempt + 1))
+                continue
             raise RpcError(f"bsc rpc eth_getLogs error: {detail}")
         result = payload.get("result") if isinstance(payload, dict) else None
         if not isinstance(result, list):
