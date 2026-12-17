@@ -4,6 +4,14 @@
 // trigger per workflow calls workflow_dispatch. GITHUB_TOKEN is a Worker
 // secret: a fine-grained GitHub token with "Actions: read and write" on the
 // repo. No token lives in this file.
+//
+// If a dispatch fails (for example, the token expired or GitHub refused the
+// call), the Worker sends a Telegram message when TELEGRAM_BOT_TOKEN and
+// TELEGRAM_CHAT_ID are set. If WORKER_HEARTBEAT_URL is set, each successful
+// dispatch pings it and each failure pings its /fail URL, so an outside
+// dead-man switch notices a Worker that stops running at all. This must be a
+// separate check from the repository's HEARTBEAT_URL: a Worker ping only says
+// the dispatch call ran, not that the poll workflow finished.
 
 export const WORKFLOWS = {
   "17 * * * *": "monitor-alerts.yml",
@@ -11,6 +19,7 @@ export const WORKFLOWS = {
 };
 
 const API = "https://api.github.com";
+const TELEGRAM_API = "https://api.telegram.org";
 
 function target(env) {
   const repo = env.GITHUB_REPO || "RezaJafari01/Crypto-Agent";
@@ -47,6 +56,54 @@ async function dispatch(env, workflow) {
   }
 }
 
+async function ping_heartbeat(env, failed) {
+  const raw = (env.WORKER_HEARTBEAT_URL || "").trim();
+  if (!raw) {
+    return;
+  }
+  const base = raw.replace(/\/+$/, "");
+  const url = failed ? `${base}/fail` : base;
+  try {
+    const response = await fetch(url, { method: "GET" });
+    if (!response.ok) {
+      console.error(
+        `crypto-monitor-cron: heartbeat returned HTTP ${response.status}`,
+      );
+    }
+  } catch (error) {
+    console.error(`crypto-monitor-cron: heartbeat failed: ${error.message}`);
+  }
+}
+
+async function alert_failure(env, workflow, detail) {
+  const token = env.TELEGRAM_BOT_TOKEN;
+  const chat = env.TELEGRAM_CHAT_ID;
+  if (!token || !chat) {
+    console.error(
+      "crypto-monitor-cron: failure alert skipped: " +
+        "TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID are not both set",
+    );
+    return;
+  }
+  const text =
+    `crypto-monitor-cron could not start ${workflow}: ${detail}. ` +
+    "Alerts and digest may stop until this is fixed.";
+  try {
+    const response = await fetch(`${TELEGRAM_API}/bot${token}/sendMessage`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ chat_id: chat, text }),
+    });
+    if (!response.ok) {
+      console.error(
+        `crypto-monitor-cron: failure alert returned HTTP ${response.status}`,
+      );
+    }
+  } catch (error) {
+    console.error(`crypto-monitor-cron: failure alert failed: ${error.message}`);
+  }
+}
+
 export default {
   async scheduled(event, env) {
     const workflow = WORKFLOWS[event.cron];
@@ -54,7 +111,15 @@ export default {
       console.error(`crypto-monitor-cron: unknown cron trigger ${event.cron}`);
       return;
     }
-    await dispatch(env, workflow);
+    try {
+      await dispatch(env, workflow);
+    } catch (error) {
+      console.error(`crypto-monitor-cron: ${error.message}`);
+      await alert_failure(env, workflow, error.message);
+      await ping_heartbeat(env, true);
+      throw error;
+    }
+    await ping_heartbeat(env, false);
     console.log(`crypto-monitor-cron: dispatched ${workflow} on ${target(env).ref}`);
   },
 

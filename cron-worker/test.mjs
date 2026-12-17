@@ -14,6 +14,34 @@ function captureFetch(status = 204, body = null) {
   return calls;
 }
 
+function routeFetch(github, telegram = { status: 200, body: '{"ok":true}' }, extra = null) {
+  const calls = [];
+  globalThis.fetch = async (url, init = {}) => {
+    const href = String(url);
+    calls.push({ url: href, init });
+    if (href.includes("api.github.com")) {
+      if (github instanceof Error) {
+        throw github;
+      }
+      return new Response(github.body ?? null, { status: github.status ?? 200 });
+    }
+    if (href.includes("api.telegram.org")) {
+      if (telegram instanceof Error) {
+        throw telegram;
+      }
+      return new Response(telegram.body ?? null, { status: telegram.status ?? 200 });
+    }
+    if (extra) {
+      if (extra instanceof Error) {
+        throw extra;
+      }
+      return new Response(extra.body ?? null, { status: extra.status ?? 200 });
+    }
+    return new Response(null, { status: 200 });
+  };
+  return calls;
+}
+
 test("the alerts cron dispatches monitor-alerts.yml on main", async () => {
   const calls = captureFetch();
   await worker.scheduled({ cron: "17 * * * *" }, env);
@@ -64,6 +92,91 @@ test("a refused dispatch reports the status without the token", async () => {
   assert.ok(error);
   assert.match(error.message, /HTTP 403/);
   assert.ok(!error.message.includes(env.GITHUB_TOKEN));
+});
+
+test("a refused dispatch sends one Telegram failure message", async () => {
+  const calls = routeFetch({
+    status: 401,
+    body: '{"message":"Bad credentials"}',
+  });
+  const alertEnv = {
+    ...env,
+    TELEGRAM_BOT_TOKEN: "tg-token-not-real",
+    TELEGRAM_CHAT_ID: "12345",
+  };
+
+  await assert.rejects(
+    worker.scheduled({ cron: "17 * * * *" }, alertEnv),
+    /HTTP 401/,
+  );
+
+  assert.equal(calls.length, 2);
+  assert.equal(
+    calls[1].url,
+    "https://api.telegram.org/bottg-token-not-real/sendMessage",
+  );
+  assert.equal(calls[1].init.method, "POST");
+  const body = JSON.parse(calls[1].init.body);
+  assert.equal(body.chat_id, "12345");
+  assert.match(body.text, /monitor-alerts\.yml/);
+  assert.match(body.text, /HTTP 401/);
+  assert.ok(!body.text.includes(env.GITHUB_TOKEN));
+});
+
+test("a missing token can still send the Telegram failure message", async () => {
+  const calls = routeFetch({ status: 204 });
+  const alertEnv = {
+    TELEGRAM_BOT_TOKEN: "tg-token-not-real",
+    TELEGRAM_CHAT_ID: "12345",
+  };
+
+  await assert.rejects(
+    worker.scheduled({ cron: "7 * * * *" }, alertEnv),
+    /GITHUB_TOKEN secret is not set/,
+  );
+
+  assert.equal(calls.length, 1);
+  assert.match(calls[0].url, /api\.telegram\.org\/bottg-token-not-real\/sendMessage$/);
+  const body = JSON.parse(calls[0].init.body);
+  assert.match(body.text, /GITHUB_TOKEN secret is not set/);
+});
+
+test("a Telegram failure does not hide the dispatch error", async () => {
+  routeFetch(
+    { status: 403, body: '{"message":"Resource not accessible"}' },
+    new Error("telegram unreachable"),
+  );
+  const alertEnv = {
+    ...env,
+    TELEGRAM_BOT_TOKEN: "tg-token-not-real",
+    TELEGRAM_CHAT_ID: "12345",
+  };
+
+  await assert.rejects(
+    worker.scheduled({ cron: "17 * * * *" }, alertEnv),
+    /dispatch monitor-alerts\.yml failed: HTTP 403/,
+  );
+});
+
+test("a successful dispatch pings WORKER_HEARTBEAT_URL when it is set", async () => {
+  const calls = routeFetch({ status: 204 });
+  const hbEnv = { ...env, WORKER_HEARTBEAT_URL: "https://hc-ping.com/abc/" };
+
+  await worker.scheduled({ cron: "17 * * * *" }, hbEnv);
+
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].url, "https://hc-ping.com/abc");
+  assert.equal(calls[1].init.method, "GET");
+});
+
+test("a failed dispatch pings the heartbeat /fail URL", async () => {
+  const calls = routeFetch({ status: 500, body: "github down" });
+  const hbEnv = { ...env, WORKER_HEARTBEAT_URL: "https://hc-ping.com/abc" };
+
+  await assert.rejects(worker.scheduled({ cron: "17 * * * *" }, hbEnv), /HTTP 500/);
+
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].url, "https://hc-ping.com/abc/fail");
 });
 
 test("every cron trigger is mapped to an existing workflow", async () => {

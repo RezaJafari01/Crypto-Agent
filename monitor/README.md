@@ -36,20 +36,36 @@ clock is a Cloudflare Worker in `cron-worker/`. It has two cron triggers (UTC):
 * `7 * * * *` dispatches `monitor-digest.yml` (`monitor digest --if-due`).
 
 Both workflows keep `workflow_dispatch` and have no `schedule` trigger, so only
-the Worker starts them. They still hold the Telegram and wallet secrets; the
-Worker holds only a GitHub token.
+the Worker starts them. They still hold the Telegram and wallet secrets.
 
-The Worker needs one secret, `GITHUB_TOKEN`: a fine-grained personal access
-token for `RezaJafari01/Crypto-Agent` with "Actions: read and write", so it can
-call `workflow_dispatch`. Add it in the Cloudflare dashboard under Workers &
-Pages → `crypto-monitor-cron` → Settings → Variables and Secrets, or with
-`wrangler secret put GITHUB_TOKEN` from `cron-worker/`. Never put the token in a
-file or in `wrangler.toml`.
+The Worker needs one required secret, `GITHUB_TOKEN`: a fine-grained personal
+access token for `RezaJafari01/Crypto-Agent` with "Actions: read and write", so
+it can call `workflow_dispatch`. Never put a secret in a file or in
+`wrangler.toml`.
 
-Deploy or update the Worker from `cron-worker/`:
+To make a failed dispatch visible, add `TELEGRAM_BOT_TOKEN` and
+`TELEGRAM_CHAT_ID` as Worker secrets, using the same values as the repository
+secrets. When a dispatch fails (for example, the GitHub token expired or GitHub
+refused the call), the Worker sends one Telegram message naming the workflow
+and the error.
+
+For a Worker or Cloudflare outage, where no dispatch happens at all, add
+`WORKER_HEARTBEAT_URL` as a Worker secret. Use the ping URL of an external check
+(healthchecks.io with a one-hour period and a 15-minute grace works). The Worker
+pings it after each successful dispatch and its `/fail` URL after a failed one,
+so the outside check alerts you when pings stop. Keep this separate from the
+repository's `HEARTBEAT_URL` check for the poll: the Worker pings after dispatch,
+while the poll pings only after a run finishes. One shared check could turn green
+before a missed or failed poll is noticed.
+
+Add secrets in the Cloudflare dashboard under Workers & Pages →
+`crypto-monitor-cron` → Settings → Variables and Secrets, or from `cron-worker/`:
 
     npx wrangler deploy
-    npx wrangler secret put GITHUB_TOKEN   # once
+    npx wrangler secret put GITHUB_TOKEN
+    npx wrangler secret put TELEGRAM_BOT_TOKEN   # failure messages
+    npx wrangler secret put TELEGRAM_CHAT_ID
+    npx wrangler secret put WORKER_HEARTBEAT_URL  # optional Worker liveness
 
 The live check stays on GitHub's `schedule`: it is read-only and slow, and no
 poll or digest depends on it. Worker tests run from the repo root with
@@ -132,7 +148,8 @@ rule stays quiet; the figure is printed by every poll and by `monitor status`.
     wallet_events:
       enabled: true
       rpc_url: https://bsc.publicnode.com
-      lookback_blocks: 2000
+      lookback_blocks: 10000
+      retries: 4
 
 Each poll reads two kinds of event log and turns either into a digest-tier alert:
 
@@ -157,14 +174,20 @@ load balanced, and a node rejects a log query whose `toBlock` is past its own
 head, so each scan stops 64 blocks short of the head it read. Lags of 8 and 18
 blocks were measured in `logs/poll.log`; 64 blocks is about 48 seconds on BSC,
 which leaves room for whichever node answers the next request and costs nothing
-worth counting on a 15-minute poll.
+worth counting on a poll. Some nodes on the same endpoint also answer "pruned
+history unavailable" for older blocks, so the RPC layer retries that answer and
+other transient node errors (`wallet_events.retries: 4` gives each contract four
+more chances).
 
-`lookback_blocks` is the largest range one request asks for, not a limit on how
-much is read. A longer gap is caught up in consecutive chunks of that size, and
-the boundary is stored after each chunk, so a long outage is read rather than
-clamped away. One poll reads at most ten chunks: if the backlog is larger, the
-blocks left are counted as pending, named in `logs/poll.log`, reported by the
-heartbeat, and named in the next digest's unavailable sentence. The next poll
+`lookback_blocks: 10000` is the largest range publicnode serves in one
+`eth_getLogs` query, not a limit on how much is read. A longer gap is caught up
+in consecutive chunks of that size, and the boundary is stored after each
+chunk, so a long outage is read rather than clamped away. One poll reads at most
+30 chunks, or 300,000 blocks at this lookback, enough for a multi-day backlog to
+catch up in about two hourly polls instead of growing faster than it drains. If
+the backlog is larger, the blocks left are counted as pending, named in
+`logs/poll.log`, reported by the heartbeat, and named in the next digest's
+unavailable sentence. The next poll
 continues at the first unread block. A chunk that fails records the failure
 and keeps the chunks already read; the next poll resumes at that chunk's own
 start, since it is the first block still unread, so blocks already read are not
