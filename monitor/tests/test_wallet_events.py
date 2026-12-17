@@ -244,6 +244,25 @@ def test_a_backlog_past_the_per_poll_cap_is_reported_and_resumed(
     assert not any("not scanned" in gap for gap in gaps_from_status(store))
 
 
+def test_the_default_poll_cap_bounds_a_large_backlog(monkeypatch, cfg, store):
+    """The unfixed cap of 30 chunks sent up to 330 log requests in one poll."""
+    store.record_snapshot(SOURCE, "scan_block", 100, "BLOCK", utc_now())
+    cfg.wallet_events.lookback_blocks = 500
+    monkeypatch.setattr(cli, "latest_block", lambda settings: 100_000)
+    seen = []
+
+    def fake_scan(_cfg, token_ids, first, head):
+        seen.append((first, head))
+        return [], []
+
+    monkeypatch.setattr(cli, "scan_wallet_events", fake_scan)
+    _, _, ok, _, pending = cli._scan_wallet_events(store, cfg, [])
+    assert cli.MAX_CHUNKS_PER_POLL == 10
+    assert ok and len(seen) == 10
+    assert store.latest_snapshot("scan_block", source=SOURCE)["value"] == 5100
+    assert pending == (100_000 - cli.HEAD_MARGIN) - 5100
+
+
 def test_a_failed_chunk_keeps_what_was_read_and_resumes_at_the_unread_block(
     monkeypatch, cfg, store
 ):
