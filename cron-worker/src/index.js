@@ -16,6 +16,15 @@
 export const WORKFLOWS = {
   "17 * * * *": "monitor-alerts.yml",
   "7 * * * *": "monitor-digest.yml",
+  "23 5 * * *": "monitor-live-check.yml",
+};
+
+// A separate check per workflow is what makes a dead-man switch meaningful:
+// one shared URL gets two pings an hour, so one cron stopping cannot be seen.
+const HEARTBEAT_ENV = {
+  "monitor-alerts.yml": "WORKER_HEARTBEAT_URL_ALERTS",
+  "monitor-digest.yml": "WORKER_HEARTBEAT_URL_DIGEST",
+  "monitor-live-check.yml": "WORKER_HEARTBEAT_URL_LIVE",
 };
 
 const API = "https://api.github.com";
@@ -48,6 +57,7 @@ async function dispatch(env, workflow) {
         "Content-Type": "application/json",
       },
       body: JSON.stringify({ ref }),
+      signal: AbortSignal.timeout(10_000),
     },
   );
   if (response.status !== 204) {
@@ -56,15 +66,23 @@ async function dispatch(env, workflow) {
   }
 }
 
-async function ping_heartbeat(env, failed) {
-  const raw = (env.WORKER_HEARTBEAT_URL || "").trim();
+function heartbeat_url(env, workflow) {
+  const name = HEARTBEAT_ENV[workflow];
+  return ((name && env[name]) || env.WORKER_HEARTBEAT_URL || "").trim();
+}
+
+async function ping_heartbeat(env, workflow, failed) {
+  const raw = heartbeat_url(env, workflow);
   if (!raw) {
     return;
   }
   const base = raw.replace(/\/+$/, "");
   const url = failed ? `${base}/fail` : base;
   try {
-    const response = await fetch(url, { method: "GET" });
+    const response = await fetch(url, {
+      method: "GET",
+      signal: AbortSignal.timeout(5_000),
+    });
     if (!response.ok) {
       console.error(
         `crypto-monitor-cron: heartbeat returned HTTP ${response.status}`,
@@ -93,6 +111,7 @@ async function alert_failure(env, workflow, detail) {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ chat_id: chat, text }),
+      signal: AbortSignal.timeout(10_000),
     });
     if (!response.ok) {
       console.error(
@@ -116,10 +135,10 @@ export default {
     } catch (error) {
       console.error(`crypto-monitor-cron: ${error.message}`);
       await alert_failure(env, workflow, error.message);
-      await ping_heartbeat(env, true);
+      await ping_heartbeat(env, workflow, true);
       throw error;
     }
-    await ping_heartbeat(env, false);
+    await ping_heartbeat(env, workflow, false);
     console.log(`crypto-monitor-cron: dispatched ${workflow} on ${target(env).ref}`);
   },
 

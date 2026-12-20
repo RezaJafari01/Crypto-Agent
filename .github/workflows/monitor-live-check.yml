@@ -4,9 +4,10 @@ name: monitor live check
 # changes its reply. This job reads the live endpoints once a day and says so.
 # It is deliberately not a pull_request check: a public endpoint that is slow or
 # down must never block a merge.
+# The Cloudflare Worker in cron-worker/ starts this job once a day through
+# `workflow_dispatch` (`23 5 * * *` UTC). There is no GitHub `schedule`; the
+# Worker's own clock is the only trigger.
 on:
-  schedule:
-    - cron: "17 5 * * *"   # 05:17 UTC daily, off the top of the hour
   workflow_dispatch:
 
 permissions:
@@ -41,3 +42,17 @@ jobs:
           # position to confirm the count, so it needs the ids too.
           MONITOR_LP_TOKEN_IDS: ${{ secrets.MONITOR_LP_TOKEN_IDS }}
         run: PYTHONPATH=src python -m monitor.livecheck
+
+      - name: Report a failed live check
+        if: failure()
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          if [ -n "$TELEGRAM_BOT_TOKEN" ] && [ -n "$TELEGRAM_CHAT_ID" ]; then
+            curl -fsS --max-time 15 -X POST \
+              "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+              --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \
+              --data-urlencode "text=monitor live check failed; see ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+              >/dev/null || true
+          fi

@@ -85,6 +85,10 @@ thresholds:
   yield_suspicious_apy: 0.15      # 15% on a stablecoin is a risk signal
   tbill_days: 14                  # days below the 3-month bill before it speaks
   gas_cost_share: 0.005           # digest: one transaction costing >0.5% of the amount
+  # LP value drop in 24h not explained by fee income (digest tier).
+  lp_value_drop_24h: 0.25
+  # A tracked token balance falling by this share between polls (critical).
+  wallet_balance_drop_fraction: 0.10
   max_alerts_per_hour: 10
   cooldown_minutes: 60
 

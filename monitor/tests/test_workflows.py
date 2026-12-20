@@ -33,7 +33,7 @@ REQUIRED = {
         "TELEGRAM_CHAT_ID",
         "MONITOR_WALLET_ADDRESS",
         "MONITOR_LP_TOKEN_IDS",
-        "HEARTBEAT_URL",
+        "DIGEST_HEARTBEAT_URL",
     ),
     "monitor-live-check.yml": (
         "TELEGRAM_BOT_TOKEN",
@@ -141,5 +141,7 @@ def test_the_live_check_stays_out_of_pull_request_checks():
     triggers = wf.get("on", wf.get(True, {}))   # YAML reads a bare `on` as True
     assert "pull_request" not in triggers
     assert "pull_request_target" not in triggers
-    assert "schedule" in triggers
+    # The Worker owns the live-check clock once it is live, so only a manual
+    # or Worker dispatch starts the job.
+    assert "schedule" not in triggers
     assert "workflow_dispatch" in triggers

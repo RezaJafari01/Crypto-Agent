@@ -34,9 +34,11 @@ clock is a Cloudflare Worker in `cron-worker/`. It has two cron triggers (UTC):
 
 * `17 * * * *` dispatches `monitor-alerts.yml` (`monitor once`).
 * `7 * * * *` dispatches `monitor-digest.yml` (`monitor digest --if-due`).
+* `23 5 * * *` dispatches `monitor-live-check.yml` once a day.
 
-Both workflows keep `workflow_dispatch` and have no `schedule` trigger, so only
-the Worker starts them. They still hold the Telegram and wallet secrets.
+All three workflows keep `workflow_dispatch`. None of them has a `schedule`
+trigger, so only the Worker starts them. All three still hold the Telegram and
+wallet secrets.
 
 The Worker needs one required secret, `GITHUB_TOKEN`: a fine-grained personal
 access token for `RezaJafari01/Crypto-Agent` with "Actions: read and write", so
@@ -49,14 +51,18 @@ secrets. When a dispatch fails (for example, the GitHub token expired or GitHub
 refused the call), the Worker sends one Telegram message naming the workflow
 and the error.
 
-For a Worker or Cloudflare outage, where no dispatch happens at all, add
-`WORKER_HEARTBEAT_URL` as a Worker secret. Use the ping URL of an external check
-(healthchecks.io with a one-hour period and a 15-minute grace works). The Worker
-pings it after each successful dispatch and its `/fail` URL after a failed one,
-so the outside check alerts you when pings stop. Keep this separate from the
-repository's `HEARTBEAT_URL` check for the poll: the Worker pings after dispatch,
-while the poll pings only after a run finishes. One shared check could turn green
-before a missed or failed poll is noticed.
+For a Worker or Cloudflare outage, add one external check per workflow:
+`WORKER_HEARTBEAT_URL_ALERTS`, `WORKER_HEARTBEAT_URL_DIGEST`, and
+`WORKER_HEARTBEAT_URL_LIVE`. Use the ping URL of a separate healthchecks.io check
+for each (one-hour period and 15-minute grace works for the two hourly jobs; one
+per day for the live check). The Worker pings the matching URL after each
+successful dispatch and its `/fail` URL after a failed one. `WORKER_HEARTBEAT_URL`
+is still accepted as a fallback, but one shared URL gets two pings an hour and
+can hide one cron trigger stopping behind the other one succeeding.
+
+Keep these separate from the repository's `HEARTBEAT_URL` check for the poll and
+`DIGEST_HEARTBEAT_URL` check for the digest: the Worker pings after dispatch,
+while the jobs ping only after a run finishes.
 
 Add secrets in the Cloudflare dashboard under Workers & Pages →
 `crypto-monitor-cron` → Settings → Variables and Secrets, or from `cron-worker/`:
@@ -65,11 +71,31 @@ Add secrets in the Cloudflare dashboard under Workers & Pages →
     npx wrangler secret put GITHUB_TOKEN
     npx wrangler secret put TELEGRAM_BOT_TOKEN   # failure messages
     npx wrangler secret put TELEGRAM_CHAT_ID
-    npx wrangler secret put WORKER_HEARTBEAT_URL  # optional Worker liveness
+    npx wrangler secret put WORKER_HEARTBEAT_URL_ALERTS
+    npx wrangler secret put WORKER_HEARTBEAT_URL_DIGEST
+    npx wrangler secret put WORKER_HEARTBEAT_URL_LIVE
 
-The live check stays on GitHub's `schedule`: it is read-only and slow, and no
-poll or digest depends on it. Worker tests run from the repo root with
-`node --test cron-worker/test.mjs`.
+### Deploy order
+
+This order keeps a day from passing without a live check while the Worker goes
+live.
+
+1. Add the Worker secrets and the repository heartbeat secrets.
+2. Deploy the Worker with `npx wrangler deploy`. It has the daily `23 5 * * *`
+trigger for `monitor-live-check.yml`.
+3. Wait for the Worker to start each workflow once and confirm each run
+   succeeds and pings the right heartbeat check. While the live check still has
+   its GitHub `schedule` (`17 5 * * *`), it can run twice a day: GitHub at 05:17
+   UTC and the Worker at 05:23 UTC. That is safe because the check is read-only.
+4. Remove the live check's `schedule` block. Done: the Worker ran the live check
+   at 05:23 UTC on 19 and 20 December 2026, both runs succeeded, and the GitHub
+   `schedule` is now gone. Only the Worker owns the live-check clock.
+5. If the Worker is rolled back or its live-check trigger is removed, put the
+   `schedule` block back.
+
+The live check is read-only and slow, and no poll or digest depends on it. Its
+workflow sends a Telegram message when the check fails. Worker tests run from
+the repo root with `node --test cron-worker/test.mjs`.
 
 ## Alerts
 
@@ -110,7 +136,10 @@ stored yet, the command says so and sends nothing.
 
 `monitor status` also prints when the last digest was sent and flags one older
 than 26 hours, because a digest job that stopped and a day with nothing to say
-look the same otherwise.
+look the same otherwise. When `DIGEST_HEARTBEAT_URL` is set, `monitor digest`
+pings it after a successful send and pings `/fail` when a send is refused. The
+workflow also sends a Telegram message when the job exits non-zero. Use a
+separate daily check for this URL, not the poll's `HEARTBEAT_URL`.
 
 Every position's share of the portfolio is printed beside its pool figures, from
 the same total the portfolio line above it shows. An incomplete lp read leaves
@@ -160,6 +189,9 @@ transfer, and the message says so.
 * a transfer of a position token the program already reads. It names the old and
 new owner and states plainly that the program cannot tell whether the
 transaction was yours.
+* an approval on a position NFT, or an operator approval for every position NFT
+(`ApprovalForAll`). These are critical alerts, as are unlimited token approvals
+and ownership changes; a bounded token approval stays digest tier.
 
 The default `bsc-dataseed` endpoint refuses `eth_getLogs` outright, which is why
 this block names its own RPC. Public endpoints also refuse a network-wide scan,
@@ -190,13 +222,24 @@ current config — so one poll sends at most 110 log requests instead of the 330
 chain per poll, so a day's backlog catches up in about two hourly polls and a
 week's in about 15. If the backlog is larger, the blocks left are counted as
 pending, named in
-`logs/poll.log`, reported by the heartbeat, and named in the next digest's
-unavailable sentence. The next poll
-continues at the first unread block. A chunk that fails records the failure
-and keeps the chunks already read; the next poll resumes at that chunk's own
-start, since it is the first block still unread, so blocks already read are not
-re-read and no range is presented as "no new approvals" when part of it was
-never read.
+`logs/poll.log`, and named in the next digest's unavailable sentence. The
+heartbeat stays green while a fresh backlog is catching up, and turns red only
+when the same backlog is still present after 24 hours. The next poll
+continues at the first unread block. The stored boundary moves only after the
+poll's wallet events are delivered, so a crash in between re-reads the range
+instead of losing an alert. A chunk that fails records the failure and keeps
+the chunks already read; the next poll resumes at that chunk's own start, so
+blocks already read are not re-read and no range is presented as "no new
+approvals" when part of it was never read. Position ownership is checked for
+every configured position id, even when the lp read failed that poll. The scan
+stops at a time budget before the workflow's ten-minute limit.
+
+Two further checks close earlier spec gaps: `lp_value_drop_24h` speaks when a
+position falls by `thresholds.lp_value_drop_24h` in a day while its uncollected
+fees grew by less than the fall; `wallet_balance_drop` is critical when a
+tracked token balance falls by `thresholds.wallet_balance_drop_fraction`
+between two reads. The balance message says plainly that the program cannot
+tell whether you signed the transfer.
 
 ## Exchange balances (disabled: unavailable from this jurisdiction)
 

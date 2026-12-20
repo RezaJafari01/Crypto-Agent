@@ -66,8 +66,10 @@ jobs:
           # Optional: the model writes the prose, and the template is used when
           # this is absent or the endpoint is down.
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-          # Optional: an outside check that notices when no run arrives at all.
-          HEARTBEAT_URL: ${{ secrets.HEARTBEAT_URL }}
+          # Optional: a separate daily check for the digest. The poll has its
+          # own HEARTBEAT_URL, so one schedule stopping cannot hide behind the
+          # other one's ping.
+          DIGEST_HEARTBEAT_URL: ${{ secrets.DIGEST_HEARTBEAT_URL }}
         run: PYTHONPATH=src python -m monitor digest --if-due
 
       - name: Save the state database
@@ -76,3 +78,17 @@ jobs:
         with:
           path: monitor/data/monitor.db
           key: monitor-db-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Report a failed digest
+        if: failure()
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          if [ -n "$TELEGRAM_BOT_TOKEN" ] && [ -n "$TELEGRAM_CHAT_ID" ]; then
+            curl -fsS --max-time 15 -X POST \
+              "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+              --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \
+              --data-urlencode "text=monitor digest failed; see ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+              >/dev/null || true
+          fi

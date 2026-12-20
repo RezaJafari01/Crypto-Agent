@@ -31,18 +31,22 @@ import signal
 import requests
 
 ENV_VAR = "HEARTBEAT_URL"
+DIGEST_ENV_VAR = "DIGEST_HEARTBEAT_URL"
 FAIL_SUFFIX = "/fail"
 TIMEOUT_SECONDS = 5
 USER_AGENT = "crypto-monitor/0.1 (read-only; phase 1)"
 
 
-def heartbeat_url() -> str:
+def heartbeat_url(env_var: str = ENV_VAR) -> str:
     """The configured ping URL, or "" when no heartbeat is set up."""
-    return (os.environ.get(ENV_VAR) or "").strip()
+    return (os.environ.get(env_var) or "").strip()
 
 
 def ping(
-    url: str | None = None, failed: bool = False, timeout: float = TIMEOUT_SECONDS
+    url: str | None = None,
+    failed: bool = False,
+    timeout: float = TIMEOUT_SECONDS,
+    env_var: str = ENV_VAR,
 ) -> str:
     """Send the heartbeat, as a failure signal when the run could not read its data.
 
@@ -52,7 +56,7 @@ def ping(
     the caller has already done its work and its exit code must not depend on
     this.
     """
-    target = heartbeat_url() if url is None else url.strip()
+    target = heartbeat_url(env_var) if url is None else url.strip()
     if not target:
         return ""
     if failed:
@@ -66,7 +70,7 @@ def ping(
     return ""
 
 
-def _on_terminate(signum: int, frame) -> None:  # noqa: ARG001 - signal handler shape
+def _on_terminate(signum: int, frame, env_var: str = ENV_VAR) -> None:  # noqa: ARG001
     """Report the kill, then exit the way the signal meant to.
 
     The ping is the point: without it a killed run is indistinguishable from a
@@ -74,10 +78,10 @@ def _on_terminate(signum: int, frame) -> None:  # noqa: ARG001 - signal handler 
     saying anything. The exit code keeps `128 + signum`, the shell's convention
     for dying on a signal, so a caller still sees a kill rather than a clean 0.
     """
-    ping(failed=True)
+    ping(failed=True, env_var=env_var)
     raise SystemExit(128 + signum)
 
 
-def fail_on_terminate() -> None:
+def fail_on_terminate(env_var: str = ENV_VAR) -> None:
     """Have this run ping /fail if it is killed before its own ping."""
-    signal.signal(signal.SIGTERM, _on_terminate)
+    signal.signal(signal.SIGTERM, lambda signum, frame: _on_terminate(signum, frame, env_var))

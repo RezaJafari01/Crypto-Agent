@@ -169,6 +169,29 @@ test("a successful dispatch pings WORKER_HEARTBEAT_URL when it is set", async ()
   assert.equal(calls[1].init.method, "GET");
 });
 
+test("each workflow uses its own heartbeat URL when one is set", async () => {
+  const calls = routeFetch({ status: 204 });
+  const hbEnv = {
+    ...env,
+    WORKER_HEARTBEAT_URL: "https://hc-ping.com/shared",
+    WORKER_HEARTBEAT_URL_ALERTS: "https://hc-ping.com/alerts",
+    WORKER_HEARTBEAT_URL_DIGEST: "https://hc-ping.com/digest",
+  };
+
+  await worker.scheduled({ cron: "17 * * * *" }, hbEnv);
+  await worker.scheduled({ cron: "7 * * * *" }, hbEnv);
+
+  assert.deepEqual(
+    calls.map((call) => call.url),
+    [
+      "https://api.github.com/repos/RezaJafari01/Crypto-Agent/actions/workflows/monitor-alerts.yml/dispatches",
+      "https://hc-ping.com/alerts",
+      "https://api.github.com/repos/RezaJafari01/Crypto-Agent/actions/workflows/monitor-digest.yml/dispatches",
+      "https://hc-ping.com/digest",
+    ],
+  );
+});
+
 test("a failed dispatch pings the heartbeat /fail URL", async () => {
   const calls = routeFetch({ status: 500, body: "github down" });
   const hbEnv = { ...env, WORKER_HEARTBEAT_URL: "https://hc-ping.com/abc" };
