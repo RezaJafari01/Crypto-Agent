@@ -8,7 +8,7 @@ from monitor import cli
 from monitor.fetch import lp
 from monitor.fetch import wallet_events as lp_wallet_events
 from monitor.fetch.lp import Position, short_id
-from monitor.store import utc_now
+from monitor.store import Store, utc_now
 
 
 def test_position_line_hides_the_full_token_id(position):
@@ -98,6 +98,35 @@ def test_the_poll_log_names_the_age_of_the_restored_database(cfg, store, capsys)
     line = capsys.readouterr().out
     assert "2026-01-01T00:00:00Z" not in line
     assert "0.0h ago" in line
+
+
+def test_a_stale_state_in_actions_is_a_gap(cfg, monkeypatch):
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    with Store(cfg.db_path) as store:
+        store.mark_success("defillama")
+        store.conn.execute(
+            "UPDATE fetch_status SET updated_at='2026-01-01T00:00:00Z'"
+        )
+        store.conn.commit()
+        problem = cli._report_state_age(cfg, store)
+    assert problem is not None
+    assert problem.startswith("state (") and problem.endswith("h old)")
+
+
+def test_an_empty_state_in_actions_is_a_gap(cfg, monkeypatch, capsys):
+    # A missed cache restore leaves an empty database, so the database itself
+    # is the evidence; no file check is needed.
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    with Store(cfg.db_path) as store:
+        problem = cli._report_state_age(cfg, store)
+    assert problem == "state (empty database)"
+    assert "state cache restore missed" in capsys.readouterr().out
+
+
+def test_a_local_empty_database_is_not_a_state_gap(cfg, monkeypatch):
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    with Store(cfg.db_path) as store:
+        assert cli._report_state_age(cfg, store) is None
 
 
 def test_a_wallet_log_failure_names_the_position_without_its_full_id(cfg, monkeypatch):

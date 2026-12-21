@@ -43,8 +43,10 @@ jobs:
           MONITOR_LP_TOKEN_IDS: ${{ secrets.MONITOR_LP_TOKEN_IDS }}
         run: PYTHONPATH=src python -m monitor.livecheck
 
+      # It runs from the repo root so it still works when checkout fails.
       - name: Report a failed live check
         if: failure()
+        working-directory: .
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}

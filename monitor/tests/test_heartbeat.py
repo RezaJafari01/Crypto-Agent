@@ -409,6 +409,23 @@ def test_the_digest_has_its_own_heartbeat_separate_from_the_poll(
     assert "heartbeat   sent (digest)" in capsys.readouterr().out
 
 
+def test_the_digest_refuses_an_empty_state_and_pings_fail(monkeypatch, capsys, cfg):
+    """A missed cache restore in the digest job is reported, not sent as a blank day."""
+    digest_url = PING_URL + "/digest"
+    seen: list[str] = []
+    monkeypatch.setenv(heartbeat.DIGEST_ENV_VAR, digest_url)
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.setattr(
+        heartbeat.requests, "get",
+        lambda url, **kwargs: (seen.append(url), Reply(200))[1],
+    )
+
+    assert cli.cmd_digest(cfg) == 1
+
+    assert seen == [digest_url + "/fail"]
+    assert "state cache restore missed" in capsys.readouterr().out
+
+
 def test_a_failed_failure_ping_still_leaves_the_run_at_zero(monkeypatch, capsys, cfg):
     """The route to /fail being unreachable must not fail the run that used it."""
     monkeypatch.setenv(heartbeat.ENV_VAR, PING_URL)

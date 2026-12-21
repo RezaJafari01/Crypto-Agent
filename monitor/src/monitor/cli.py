@@ -227,14 +227,16 @@ def _retry_failed(
 def _report_state_age(cfg: Config, store: Store) -> str | None:
     """Say how old the state this run starts from is, so a cache miss shows up.
 
-    In GitHub Actions an empty or stale state database usually means the cache
-    restore missed. That resets rule history and can drop the wallet scan
-    position, so it is reported as a gap there, not only printed.
+    In GitHub Actions an empty state database means the cache restore missed
+    or a first-ever run, and a stale one means the restore brought back an old
+    copy. Either resets rule history and can drop the wallet scan position, so
+    it is reported as a gap there, not only printed. The database itself is
+    the evidence: no file check or extra workflow step is needed.
     """
     in_actions = os.environ.get("GITHUB_ACTIONS") == "true"
     last = store.last_written()
     if last is None:
-        print("state       empty database (first run, or the cache restore found nothing)")
+        print("state       empty database (first run, or the state cache restore missed)")
         return "state (empty database)" if in_actions else None
     age = (parse_iso(utc_now()) - parse_iso(last)).total_seconds() / 3600
     print(f"state       restored database last written {age:.1f}h ago ({last})")
@@ -1280,11 +1282,23 @@ def cmd_digest(
     a digest already left in the last day.
     """
     with _open(cfg) as store:
+        state_problem = _report_state_age(cfg, store)
         if if_due:
             due, why = digest_due(cfg, store)
             if not due:
                 print(f"digest          not due: {why}")
                 return 0
+
+        # An empty state in a scheduled job means the cache restore missed or
+        # lost its history; there is nothing safe to summarise, and the digest
+        # heartbeat must go red rather than stay silent. A merely old state is
+        # still summarised: the stalled note in the digest names its age.
+        if state_problem and store.last_written() is None:
+            _digest_heartbeat(failed=True)
+            return _fail(
+                f"state is empty ({state_problem}); no digest sent, check the"
+                " state cache"
+            )
 
         # A send that failed is tried again here while it is still news, so the
         # digest is the retry path as well as the daily summary.

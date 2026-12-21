@@ -45,6 +45,11 @@ access token for `RezaJafari01/Crypto-Agent` with "Actions: read and write", so
 it can call `workflow_dispatch`. Never put a secret in a file or in
 `wrangler.toml`.
 
+The Worker retries a dispatch once after a short pause when the failure is
+transient (a network error, a timeout or a 5xx). A refusal such as HTTP 401 or
+403 is reported at once, because a second try cannot clear it. HTTP 429 is not
+retried either: a rate limit can last longer than a short pause.
+
 To make a failed dispatch visible, add `TELEGRAM_BOT_TOKEN` and
 `TELEGRAM_CHAT_ID` as Worker secrets, using the same values as the repository
 secrets. When a dispatch fails (for example, the GitHub token expired or GitHub
@@ -97,6 +102,13 @@ The live check is read-only and slow, and no poll or digest depends on it. Its
 workflow sends a Telegram message when the check fails. Worker tests run from
 the repo root with `node --test cron-worker/test.mjs`.
 
+All three scheduled jobs send one Telegram message when their job fails, so a
+crash before the monitor's own heartbeat still reaches the chat. To prove the
+workflow-to-Telegram route by hand, dispatch `monitor-alerts.yml` with the
+`test_alert` input set to true: the poll runs, then `monitor test-alert` sends
+one `[TEST]` message. Scheduled dispatches from the Worker never set this
+input.
+
 ## Alerts
 
 Alerts go to one Telegram chat. `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` in
@@ -122,6 +134,16 @@ exits non-zero. A revoked token or a bot that the chat blocked still returns
 every price and balance, so without this the run would look green and the first
 news would be the digest. Sends held by the hourly cap, or not tried because no
 token is set, are not failures and do not turn the run red.
+
+Both scheduled jobs restore their state database from an Actions cache. An
+empty restored database means the restore missed or this is the first run. In
+GitHub Actions the poll reports it as a `state (empty database)` gap and pings
+its heartbeat `/fail` URL. The digest refuses to send from an empty state,
+pings its `/fail` URL and exits non-zero. A restored database older than two
+poll intervals is also reported as a state gap. A first-ever run looks the
+same as a missed restore on that one run. A run that leaves an empty database
+does not save it to the cache, so the last good database stays the newest
+entry.
 
 ## The digest
 

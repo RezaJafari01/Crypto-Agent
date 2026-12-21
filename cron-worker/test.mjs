@@ -5,25 +5,25 @@ import worker, { WORKFLOWS } from "./src/index.js";
 
 const env = { GITHUB_TOKEN: "test-token-not-real" };
 
-function captureFetch(status = 204, body = null) {
-  const calls = [];
-  globalThis.fetch = async (url, init = {}) => {
-    calls.push({ url: String(url), init });
-    return new Response(body, { status });
-  };
-  return calls;
-}
-
-function routeFetch(github, telegram = { status: 200, body: '{"ok":true}' }, extra = null) {
+function fakeFetch({
+  dispatchStatus = 204,
+  dispatchBody = null,
+  dispatchSequence = null,
+  telegram = { status: 200, body: '{"ok":true}' },
+} = {}) {
   const calls = [];
   globalThis.fetch = async (url, init = {}) => {
     const href = String(url);
     calls.push({ url: href, init });
-    if (href.includes("api.github.com")) {
-      if (github instanceof Error) {
-        throw github;
+    if (href.includes("/dispatches")) {
+      if (dispatchSequence && dispatchSequence.length) {
+        const next = dispatchSequence.shift();
+        if (next instanceof Error) {
+          throw next;
+        }
+        return new Response(next.body ?? null, { status: next.status ?? 204 });
       }
-      return new Response(github.body ?? null, { status: github.status ?? 200 });
+      return new Response(dispatchBody, { status: dispatchStatus });
     }
     if (href.includes("api.telegram.org")) {
       if (telegram instanceof Error) {
@@ -31,49 +31,47 @@ function routeFetch(github, telegram = { status: 200, body: '{"ok":true}' }, ext
       }
       return new Response(telegram.body ?? null, { status: telegram.status ?? 200 });
     }
-    if (extra) {
-      if (extra instanceof Error) {
-        throw extra;
-      }
-      return new Response(extra.body ?? null, { status: extra.status ?? 200 });
-    }
     return new Response(null, { status: 200 });
   };
   return calls;
 }
 
+const isDispatch = (call) => call.url.includes("/dispatches");
+const isTelegram = (call) => call.url.includes("api.telegram.org");
+const alertsDispatch =
+  "https://api.github.com/repos/RezaJafari01/Crypto-Agent/actions/workflows/monitor-alerts.yml/dispatches";
+
 test("the alerts cron dispatches monitor-alerts.yml on main", async () => {
-  const calls = captureFetch();
+  const calls = fakeFetch();
   await worker.scheduled({ cron: "17 * * * *" }, env);
 
-  assert.equal(calls.length, 1);
-  assert.equal(
-    calls[0].url,
-    "https://api.github.com/repos/RezaJafari01/Crypto-Agent/actions/workflows/monitor-alerts.yml/dispatches",
-  );
-  assert.equal(calls[0].init.method, "POST");
-  assert.equal(calls[0].init.headers.Authorization, `Bearer ${env.GITHUB_TOKEN}`);
-  assert.equal(calls[0].init.headers["User-Agent"], "crypto-monitor-cron");
-  assert.deepEqual(JSON.parse(calls[0].init.body), { ref: "main" });
+  const dispatches = calls.filter(isDispatch);
+  assert.equal(dispatches.length, 1);
+  assert.equal(dispatches[0].url, alertsDispatch);
+  assert.equal(dispatches[0].init.method, "POST");
+  assert.equal(dispatches[0].init.headers.Authorization, `Bearer ${env.GITHUB_TOKEN}`);
+  assert.equal(dispatches[0].init.headers["User-Agent"], "crypto-monitor-cron");
+  assert.deepEqual(JSON.parse(dispatches[0].init.body), { ref: "main" });
 });
 
 test("the digest cron dispatches monitor-digest.yml", async () => {
-  const calls = captureFetch();
+  const calls = fakeFetch();
   await worker.scheduled({ cron: "7 * * * *" }, env);
 
-  assert.equal(calls.length, 1);
-  assert.match(calls[0].url, /\/workflows\/monitor-digest\.yml\/dispatches$/);
-  assert.equal(calls[0].init.method, "POST");
+  const dispatches = calls.filter(isDispatch);
+  assert.equal(dispatches.length, 1);
+  assert.match(dispatches[0].url, /\/workflows\/monitor-digest\.yml\/dispatches$/);
+  assert.equal(dispatches[0].init.method, "POST");
 });
 
 test("an unknown cron trigger makes no request", async () => {
-  const calls = captureFetch();
+  const calls = fakeFetch();
   await worker.scheduled({ cron: "0 0 * * *" }, env);
   assert.equal(calls.length, 0);
 });
 
 test("a missing token fails before any request", async () => {
-  const calls = captureFetch();
+  const calls = fakeFetch();
   await assert.rejects(
     worker.scheduled({ cron: "17 * * * *" }, {}),
     /GITHUB_TOKEN secret is not set/,
@@ -82,7 +80,7 @@ test("a missing token fails before any request", async () => {
 });
 
 test("a refused dispatch reports the status without the token", async () => {
-  captureFetch(403, '{"message":"Resource not accessible by personal access token"}');
+  fakeFetch({ dispatchStatus: 403, dispatchBody: '{"message":"Resource not accessible by personal access token"}' });
   let error;
   try {
     await worker.scheduled({ cron: "17 * * * *" }, env);
@@ -95,9 +93,9 @@ test("a refused dispatch reports the status without the token", async () => {
 });
 
 test("a refused dispatch sends one Telegram failure message", async () => {
-  const calls = routeFetch({
-    status: 401,
-    body: '{"message":"Bad credentials"}',
+  const calls = fakeFetch({
+    dispatchStatus: 401,
+    dispatchBody: '{"message":"Bad credentials"}',
   });
   const alertEnv = {
     ...env,
@@ -110,13 +108,14 @@ test("a refused dispatch sends one Telegram failure message", async () => {
     /HTTP 401/,
   );
 
-  assert.equal(calls.length, 2);
+  const messages = calls.filter(isTelegram);
+  assert.equal(messages.length, 1);
   assert.equal(
-    calls[1].url,
+    messages[0].url,
     "https://api.telegram.org/bottg-token-not-real/sendMessage",
   );
-  assert.equal(calls[1].init.method, "POST");
-  const body = JSON.parse(calls[1].init.body);
+  assert.equal(messages[0].init.method, "POST");
+  const body = JSON.parse(messages[0].init.body);
   assert.equal(body.chat_id, "12345");
   assert.match(body.text, /monitor-alerts\.yml/);
   assert.match(body.text, /HTTP 401/);
@@ -124,7 +123,7 @@ test("a refused dispatch sends one Telegram failure message", async () => {
 });
 
 test("a missing token can still send the Telegram failure message", async () => {
-  const calls = routeFetch({ status: 204 });
+  const calls = fakeFetch();
   const alertEnv = {
     TELEGRAM_BOT_TOKEN: "tg-token-not-real",
     TELEGRAM_CHAT_ID: "12345",
@@ -135,17 +134,19 @@ test("a missing token can still send the Telegram failure message", async () => 
     /GITHUB_TOKEN secret is not set/,
   );
 
-  assert.equal(calls.length, 1);
-  assert.match(calls[0].url, /api\.telegram\.org\/bottg-token-not-real\/sendMessage$/);
-  const body = JSON.parse(calls[0].init.body);
+  const messages = calls.filter(isTelegram);
+  assert.equal(messages.length, 1);
+  assert.match(messages[0].url, /api\.telegram\.org\/bottg-token-not-real\/sendMessage$/);
+  const body = JSON.parse(messages[0].init.body);
   assert.match(body.text, /GITHUB_TOKEN secret is not set/);
 });
 
 test("a Telegram failure does not hide the dispatch error", async () => {
-  routeFetch(
-    { status: 403, body: '{"message":"Resource not accessible"}' },
-    new Error("telegram unreachable"),
-  );
+  fakeFetch({
+    dispatchStatus: 403,
+    dispatchBody: '{"message":"Resource not accessible"}',
+    telegram: new Error("telegram unreachable"),
+  });
   const alertEnv = {
     ...env,
     TELEGRAM_BOT_TOKEN: "tg-token-not-real",
@@ -159,18 +160,19 @@ test("a Telegram failure does not hide the dispatch error", async () => {
 });
 
 test("a successful dispatch pings WORKER_HEARTBEAT_URL when it is set", async () => {
-  const calls = routeFetch({ status: 204 });
+  const calls = fakeFetch();
   const hbEnv = { ...env, WORKER_HEARTBEAT_URL: "https://hc-ping.com/abc/" };
 
   await worker.scheduled({ cron: "17 * * * *" }, hbEnv);
 
-  assert.equal(calls.length, 2);
-  assert.equal(calls[1].url, "https://hc-ping.com/abc");
-  assert.equal(calls[1].init.method, "GET");
+  const pings = calls.filter((call) => call.url.startsWith("https://hc-ping.com/"));
+  assert.equal(pings.length, 1);
+  assert.equal(pings[0].url, "https://hc-ping.com/abc");
+  assert.equal(pings[0].init.method, "GET");
 });
 
 test("each workflow uses its own heartbeat URL when one is set", async () => {
-  const calls = routeFetch({ status: 204 });
+  const calls = fakeFetch();
   const hbEnv = {
     ...env,
     WORKER_HEARTBEAT_URL: "https://hc-ping.com/shared",
@@ -182,24 +184,65 @@ test("each workflow uses its own heartbeat URL when one is set", async () => {
   await worker.scheduled({ cron: "7 * * * *" }, hbEnv);
 
   assert.deepEqual(
-    calls.map((call) => call.url),
-    [
-      "https://api.github.com/repos/RezaJafari01/Crypto-Agent/actions/workflows/monitor-alerts.yml/dispatches",
-      "https://hc-ping.com/alerts",
-      "https://api.github.com/repos/RezaJafari01/Crypto-Agent/actions/workflows/monitor-digest.yml/dispatches",
-      "https://hc-ping.com/digest",
-    ],
+    calls.filter((call) => call.url.startsWith("https://hc-ping.com/")).map((call) => call.url),
+    ["https://hc-ping.com/alerts", "https://hc-ping.com/digest"],
   );
 });
 
-test("a failed dispatch pings the heartbeat /fail URL", async () => {
-  const calls = routeFetch({ status: 500, body: "github down" });
+test("a transient dispatch failure is retried once and succeeds", async () => {
+  const calls = fakeFetch({
+    dispatchSequence: [
+      { status: 503, body: "github busy" },
+      { status: 204 },
+    ],
+  });
+
+  await worker.scheduled({ cron: "17 * * * *" }, env);
+
+  assert.equal(calls.filter(isDispatch).length, 2);
+  assert.equal(calls.filter(isTelegram).length, 0);
+});
+
+test("a network failure is retried once and is not reported as a dispatch error", async () => {
+  const calls = fakeFetch({
+    dispatchSequence: [
+      new TypeError("fetch failed"),
+      { status: 204 },
+    ],
+  });
+
+  await worker.scheduled({ cron: "17 * * * *" }, env);
+
+  assert.equal(calls.filter(isDispatch).length, 2);
+  assert.equal(calls.filter(isTelegram).length, 0);
+});
+
+test("a 5xx that persists pings the heartbeat /fail URL after the retry", async () => {
+  const calls = fakeFetch({ dispatchStatus: 500, dispatchBody: "github down" });
   const hbEnv = { ...env, WORKER_HEARTBEAT_URL: "https://hc-ping.com/abc" };
 
   await assert.rejects(worker.scheduled({ cron: "17 * * * *" }, hbEnv), /HTTP 500/);
 
-  assert.equal(calls.length, 2);
-  assert.equal(calls[1].url, "https://hc-ping.com/abc/fail");
+  assert.equal(calls.filter(isDispatch).length, 2);
+  const pings = calls.filter((call) => call.url.startsWith("https://hc-ping.com/"));
+  assert.equal(pings.length, 1);
+  assert.equal(pings[0].url, "https://hc-ping.com/abc/fail");
+});
+
+test("a 403 is not retried", async () => {
+  const calls = fakeFetch({ dispatchStatus: 403, dispatchBody: "no access" });
+
+  await assert.rejects(worker.scheduled({ cron: "17 * * * *" }, env), /HTTP 403/);
+
+  assert.equal(calls.filter(isDispatch).length, 1);
+});
+
+test("a 429 rate limit is not retried after a fixed second", async () => {
+  const calls = fakeFetch({ dispatchStatus: 429, dispatchBody: "rate limited" });
+
+  await assert.rejects(worker.scheduled({ cron: "17 * * * *" }, env), /HTTP 429/);
+
+  assert.equal(calls.filter(isDispatch).length, 1);
 });
 
 test("every cron trigger is mapped to an existing workflow", async () => {
