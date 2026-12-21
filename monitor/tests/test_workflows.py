@@ -33,7 +33,7 @@ REQUIRED = {
         "TELEGRAM_CHAT_ID",
         "MONITOR_WALLET_ADDRESS",
         "MONITOR_LP_TOKEN_IDS",
-        "HEARTBEAT_URL",
+        "DIGEST_HEARTBEAT_URL",
     ),
     "monitor-live-check.yml": (
         "TELEGRAM_BOT_TOKEN",
@@ -105,8 +105,15 @@ def test_the_state_cache_chain_is_restore_then_run_then_save():
             i for i, s in enumerate(steps)
             if str(s.get("uses", "")).startswith("actions/cache/save@")
         )
-        run_at = next(i for i, s in enumerate(steps) if isinstance(s.get("run"), str))
-        assert restore_at < run_at < save_at, name
+        run_at = next(
+            i for i, s in enumerate(steps)
+            if isinstance(s.get("run"), str) and "python -m monitor" in s["run"]
+        )
+        drop_at = next(
+            i for i, s in enumerate(steps)
+            if isinstance(s.get("run"), str) and "store.last_written()" in s["run"]
+        )
+        assert restore_at < run_at < drop_at < save_at, name
         restore, save = steps[restore_at], steps[save_at]
         assert restore["with"]["path"] == path, name
         assert save["with"]["path"] == path, name
@@ -116,6 +123,35 @@ def test_the_state_cache_chain_is_restore_then_run_then_save():
         condition = str(save.get("if", ""))
         assert "always()" in condition, name
         assert f"hashFiles('{path}')" in condition, name
+        drop = steps[drop_at]
+        assert drop.get("if") == condition, name
+        assert "os.remove" in drop["run"], name
+
+
+def test_every_scheduled_job_reports_a_failure_to_telegram():
+    """A crash before the monitor's own heartbeat must still reach the chat."""
+    for name in ("monitor-alerts.yml", "monitor-digest.yml", "monitor-live-check.yml"):
+        steps = next(iter(workflow(name)["jobs"].values()))["steps"]
+        reporting = [
+            s for s in steps
+            if "failure()" in str(s.get("if", ""))
+            and "sendMessage" in str(s.get("run", ""))
+        ]
+        assert reporting, f"{name} has no failure step that sends Telegram"
+        for step in reporting:
+            assert step.get("working-directory") == ".", name
+
+
+def test_the_poll_delivery_test_only_runs_when_requested():
+    """A manual dispatch can prove workflow-to-Telegram delivery with one test message."""
+    wf = workflow("monitor-alerts.yml")
+    triggers = wf.get("on", wf.get(True, {}))
+    inputs = triggers["workflow_dispatch"]["inputs"]
+    assert inputs["test_alert"]["default"] is False
+    steps = next(iter(wf["jobs"].values()))["steps"]
+    tests = [s for s in steps if "monitor test-alert" in str(s.get("run", ""))]
+    assert len(tests) == 1
+    assert "inputs.test_alert" in str(tests[0].get("if", ""))
 
 
 def test_the_two_jobs_that_share_a_database_do_not_run_at_once():
@@ -141,5 +177,7 @@ def test_the_live_check_stays_out_of_pull_request_checks():
     triggers = wf.get("on", wf.get(True, {}))   # YAML reads a bare `on` as True
     assert "pull_request" not in triggers
     assert "pull_request_target" not in triggers
-    assert "schedule" in triggers
+    # The Worker owns the live-check clock once it is live, so only a manual
+    # or Worker dispatch starts the job.
+    assert "schedule" not in triggers
     assert "workflow_dispatch" in triggers

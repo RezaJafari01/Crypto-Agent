@@ -66,9 +66,34 @@ jobs:
           # Optional: the model writes the prose, and the template is used when
           # this is absent or the endpoint is down.
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-          # Optional: an outside check that notices when no run arrives at all.
-          HEARTBEAT_URL: ${{ secrets.HEARTBEAT_URL }}
+          # Optional: a separate daily check for the digest. The poll has its
+          # own HEARTBEAT_URL, so one schedule stopping cannot hide behind the
+          # other one's ping.
+          DIGEST_HEARTBEAT_URL: ${{ secrets.DIGEST_HEARTBEAT_URL }}
         run: PYTHONPATH=src python -m monitor digest --if-due
+
+      # An empty database must never become the newest cache entry: the next
+      # run would restore it instead of the last good database. A run that
+      # writes no state (for example, a refused digest) removes the file here,
+      # so the save step below is skipped.
+      - name: Drop an empty state database
+        if: always() && hashFiles('monitor/data/monitor.db') != ''
+        run: |
+          PYTHONPATH=src python - <<'PY'
+          import os
+          from monitor.store import Store
+
+          store = Store("data/monitor.db")
+          try:
+              empty = store.last_written() is None
+          finally:
+              store.close()
+          if empty:
+              for suffix in ("", "-wal", "-shm"):
+                  path = "data/monitor.db" + suffix
+                  if os.path.exists(path):
+                      os.remove(path)
+          PY
 
       - name: Save the state database
         if: always() && hashFiles('monitor/data/monitor.db') != ''
@@ -76,3 +101,19 @@ jobs:
         with:
           path: monitor/data/monitor.db
           key: monitor-db-${{ github.run_id }}-${{ github.run_attempt }}
+
+      # It runs from the repo root so it still works when checkout fails.
+      - name: Report a failed digest
+        if: failure()
+        working-directory: .
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          if [ -n "$TELEGRAM_BOT_TOKEN" ] && [ -n "$TELEGRAM_CHAT_ID" ]; then
+            curl -fsS --max-time 15 -X POST \
+              "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+              --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \
+              --data-urlencode "text=monitor digest failed; see ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+              >/dev/null || true
+          fi

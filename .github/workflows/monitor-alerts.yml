@@ -19,6 +19,11 @@ name: monitor alerts
 # allowance. 96 runs a day is a lot of them; see the note at the bottom.
 on:
   workflow_dispatch:
+    inputs:
+      test_alert:
+        description: "Send one [TEST] Telegram message after the poll to prove delivery"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -81,15 +86,69 @@ jobs:
         # shows as a red run instead of a quiet one.
         run: PYTHONPATH=src python -m monitor once
 
+      # Manual dispatch input only: proves the workflow-to-Telegram route with
+      # one harmless message. The Worker never sets it, so scheduled polls
+      # send no test messages.
+      - name: Send the delivery test alert
+        if: ${{ inputs.test_alert }}
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          MONITOR_WALLET_ADDRESS: ${{ secrets.MONITOR_WALLET_ADDRESS }}
+          MONITOR_LP_TOKEN_IDS: ${{ secrets.MONITOR_LP_TOKEN_IDS }}
+        run: PYTHONPATH=src python -m monitor test-alert
+
+      # An empty database must never become the newest cache entry: the next
+      # run would restore it instead of the last good database. A run that
+      # writes no state (for example, a poll that stops before its first write)
+      # removes the file here, so the save step below is skipped.
+      - name: Drop an empty state database
+        if: always() && hashFiles('monitor/data/monitor.db') != ''
+        run: |
+          PYTHONPATH=src python - <<'PY'
+          import os
+          from monitor.store import Store
+
+          store = Store("data/monitor.db")
+          try:
+              empty = store.last_written() is None
+          finally:
+              store.close()
+          if empty:
+              for suffix in ("", "-wal", "-shm"):
+                  path = "data/monitor.db" + suffix
+                  if os.path.exists(path):
+                      os.remove(path)
+          PY
+
       # `if: always()` so the state from a run that alerted and then failed a
       # read is still kept. The guard keeps the step quiet on the very first run,
-      # when no database exists yet to save.
+      # when no database exists yet to save, and after the drop step above
+      # removes an empty database.
       - name: Save the state database
         if: always() && hashFiles('monitor/data/monitor.db') != ''
         uses: actions/cache/save@v4
         with:
           path: monitor/data/monitor.db
           key: monitor-db-${{ github.run_id }}-${{ github.run_attempt }}
+
+      # A crash before the monitor's own heartbeat fires leaves the run red
+      # without a message. This sends one, like the digest and live-check jobs.
+      # It runs from the repo root so it still works when checkout fails.
+      - name: Report a failed poll
+        if: failure()
+        working-directory: .
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          if [ -n "$TELEGRAM_BOT_TOKEN" ] && [ -n "$TELEGRAM_CHAT_ID" ]; then
+            curl -fsS --max-time 15 -X POST \
+              "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+              --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \
+              --data-urlencode "text=monitor alerts failed; see ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+              >/dev/null || true
+          fi
 
 # Changing the cadence: 96 runs a day at roughly a minute each is about 3,000
 # minutes a month, more than the 2,000 a private repository gets on the free

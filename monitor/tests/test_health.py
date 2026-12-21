@@ -14,8 +14,10 @@ from monitor.fetch.poolstats import PoolStats
 from monitor.fetch.prices import Quote
 from monitor.notify import Notifier
 from monitor.rules import (
+    RULE_LP_VALUE_DROP,
     RULE_POOL_PRICE,
     RULE_TVL,
+    RULE_WALLET_BALANCE_DROP,
     RULE_WATCHLIST,
     evaluate,
 )
@@ -128,6 +130,40 @@ def pool_price_events(cfg, store, pos, spot: float) -> list:
         pool_stats={},
     )
     return [e for e in events if e.rule == RULE_POOL_PRICE]
+
+
+def test_an_lp_value_drop_beyond_its_fee_income_is_digest(cfg, store, position):
+    pos = position(value_usd=75.0, fees_usd=1.0)
+    source = f"lp:{pos.pool}:{pos.token_id}"
+    old = minutes_ago(24 * 60)
+    store.record_snapshot(source, "value_usd", 100.0, "USD", old)
+    store.record_snapshot(source, "fees_usd", 0.5, "USD", old)
+    events, _ = evaluate(cfg, store, [], None, positions=[pos], pool_stats={})
+    fired = [e for e in events if e.rule == RULE_LP_VALUE_DROP]
+    assert [e.severity for e in fired] == ["digest"]
+    assert "25.0%" in fired[0].message
+    assert "fees grew by $0.50" in fired[0].message
+
+
+def test_a_small_lp_value_drop_stays_silent(cfg, store, position):
+    pos = position(value_usd=90.0, fees_usd=1.0)
+    source = f"lp:{pos.pool}:{pos.token_id}"
+    old = minutes_ago(24 * 60)
+    store.record_snapshot(source, "value_usd", 100.0, "USD", old)
+    store.record_snapshot(source, "fees_usd", 0.5, "USD", old)
+    events, _ = evaluate(cfg, store, [], None, positions=[pos], pool_stats={})
+    assert [e for e in events if e.rule == RULE_LP_VALUE_DROP] == []
+
+
+def test_a_wallet_token_balance_drop_is_critical(cfg, store):
+    events, _ = evaluate(
+        cfg, store, [], None,
+        balances={"USDT": 5.0},
+        previous_balances={"USDT": (10.0, minutes_ago(60))},
+    )
+    fired = [e for e in events if e.rule == RULE_WALLET_BALANCE_DROP]
+    assert [e.severity for e in fired] == ["critical"]
+    assert "USDT balance fell 50.0%" in fired[0].message
 
 
 def test_pool_price_away_from_spot_is_critical(cfg, store, position):

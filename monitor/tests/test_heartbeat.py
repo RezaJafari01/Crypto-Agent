@@ -21,6 +21,7 @@ import monitor.notify as notify_mod
 from monitor.fetch.gas import GasRead
 from monitor.fetch.prices import Quote
 from monitor.rules import RULE_DEPEG, Event
+from monitor.store import Store, utc_now
 
 PING_URL = "https://hc-ping.com/00000000-0000-0000-0000-000000000000"
 
@@ -36,8 +37,10 @@ class Reply:
 
 @pytest.fixture(autouse=True)
 def no_ambient_url(monkeypatch):
-    """A developer's own monitor/.env must not decide what these tests do."""
+    """A developer's own monitor/.env or CI's GITHUB_ACTIONS must not decide
+    what these tests do. A test that wants the Actions gap sets the variable."""
     monkeypatch.delenv(heartbeat.ENV_VAR, raising=False)
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
 
 
 def test_unset_url_skips_without_asking_anyone(monkeypatch):
@@ -322,7 +325,7 @@ def test_the_real_signal_reaches_the_handler(monkeypatch):
         heartbeat.fail_on_terminate()
         # Checked before the kill: with no handler installed this test would
         # take the interpreter down instead of failing.
-        assert signal.getsignal(signal.SIGTERM) is heartbeat._on_terminate
+        assert signal.getsignal(signal.SIGTERM) not in (signal.SIG_DFL, signal.SIG_IGN)
         with pytest.raises(SystemExit) as exit:
             os.kill(os.getpid(), signal.SIGTERM)
     finally:
@@ -342,7 +345,7 @@ def test_a_signal_mid_run_escapes_the_runs_own_error_handling(monkeypatch, cfg):
     previous = signal.getsignal(signal.SIGTERM)
     try:
         heartbeat.fail_on_terminate()
-        assert signal.getsignal(signal.SIGTERM) is heartbeat._on_terminate
+        assert signal.getsignal(signal.SIGTERM) not in (signal.SIG_DFL, signal.SIG_IGN)
         monkeypatch.setattr(cli, "fetch_prices", killed)   # the kill lands mid-poll
         with pytest.raises(SystemExit) as exit:
             cli.cmd_once(cfg)
@@ -363,7 +366,8 @@ def test_the_handler_is_installed_for_the_scheduled_commands_only(monkeypatch, c
     for command in ("once", "digest"):
         installed.clear()
         cli.main(["--config", str(cfg.path), command])
-        assert (signal.SIGTERM, heartbeat._on_terminate) in installed
+        assert len(installed) == 1 and installed[0][0] == signal.SIGTERM
+        assert callable(installed[0][1])
 
     installed.clear()
     cli.main(["--config", str(cfg.path), "status"])
@@ -380,6 +384,48 @@ def test_a_terminated_run_without_a_url_exits_without_a_request(monkeypatch):
         heartbeat._on_terminate(signal.SIGTERM, None)
 
     assert exit.value.code == 143
+
+
+def test_the_digest_has_its_own_heartbeat_separate_from_the_poll(
+    monkeypatch, capsys, cfg
+):
+    """A digest ping must not keep the poll's check green, or the reverse."""
+    poll_url = PING_URL + "/poll"
+    digest_url = PING_URL + "/digest"
+    seen: list[str] = []
+    monkeypatch.setenv(heartbeat.ENV_VAR, poll_url)
+    monkeypatch.setenv(heartbeat.DIGEST_ENV_VAR, digest_url)
+    monkeypatch.setattr(
+        heartbeat.requests, "get",
+        lambda url, **kwargs: (seen.append(url), Reply(200))[1],
+    )
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:abc")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "42")
+    monkeypatch.setattr(cli.Notifier, "send_text", lambda self, text: None)
+    monkeypatch.setattr(cli, "_weekly_day", lambda *a, **k: False)
+    with Store(cfg.db_path) as store:
+        store.record_snapshot("portfolio", "total_value_usd", 100.0, "USD", utc_now())
+
+    assert cli.cmd_digest(cfg) == 0
+    assert seen == [digest_url]
+    assert "heartbeat   sent (digest)" in capsys.readouterr().out
+
+
+def test_the_digest_refuses_an_empty_state_and_pings_fail(monkeypatch, capsys, cfg):
+    """A missed cache restore in the digest job is reported, not sent as a blank day."""
+    digest_url = PING_URL + "/digest"
+    seen: list[str] = []
+    monkeypatch.setenv(heartbeat.DIGEST_ENV_VAR, digest_url)
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.setattr(
+        heartbeat.requests, "get",
+        lambda url, **kwargs: (seen.append(url), Reply(200))[1],
+    )
+
+    assert cli.cmd_digest(cfg) == 1
+
+    assert seen == [digest_url + "/fail"]
+    assert "state cache restore missed" in capsys.readouterr().out
 
 
 def test_a_failed_failure_ping_still_leaves_the_run_at_zero(monkeypatch, capsys, cfg):

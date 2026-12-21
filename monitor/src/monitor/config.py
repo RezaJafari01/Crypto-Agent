@@ -83,6 +83,8 @@ class Thresholds:
     yield_suspicious_apy: float = 0.15 # 15% on a stablecoin is a risk signal
     tbill_days: int = 14               # days below the bill before it speaks
     gas_cost_share: float = 0.005      # one transaction costing this share of the amount
+    lp_value_drop_24h: float = 0.25    # lp value drop in 24h not explained by fees
+    wallet_balance_drop_fraction: float = 0.10  # token balance drop between polls
 
 
 @dataclass
@@ -326,6 +328,10 @@ def load_config(path: str | os.PathLike | None = None) -> Config:
         yield_suspicious_apy=float(th.get("yield_suspicious_apy", 0.15)),
         tbill_days=int(th.get("tbill_days", 14)),
         gas_cost_share=float(th.get("gas_cost_share", 0.005)),
+        lp_value_drop_24h=float(th.get("lp_value_drop_24h", 0.25)),
+        wallet_balance_drop_fraction=float(
+            th.get("wallet_balance_drop_fraction", 0.10)
+        ),
     )
     if thresholds.lp_range_margin_ticks < 0:
         raise ConfigError("thresholds.lp_range_margin_ticks must not be negative")
@@ -350,6 +356,9 @@ def load_config(path: str | os.PathLike | None = None) -> Config:
         raise ConfigError("thresholds.tbill_days must be at least 1")
     if not 0 < thresholds.gas_cost_share < 1:
         raise ConfigError("thresholds.gas_cost_share must be between 0 and 1")
+    for key in ("lp_value_drop_24h", "wallet_balance_drop_fraction"):
+        if not 0 < getattr(thresholds, key) < 1:
+            raise ConfigError(f"thresholds.{key} must be between 0 and 1")
 
     # Schedule -----------------------------------------------------------
     sc = _require(raw, "schedule", "config")

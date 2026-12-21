@@ -18,7 +18,12 @@ from .fetch.gas import SOURCE as GAS_SOURCE, GasRead
 from .fetch.lp import Position, band_distance, band_zone
 from .fetch.poolstats import SOURCE as POOL_SOURCE, PoolStats
 from .fetch.prices import Quote
-from .fetch.wallet_events import SOURCE as WALLET_EVENTS_SOURCE, Approval, PositionMove
+from .fetch.wallet_events import (
+    SOURCE as WALLET_EVENTS_SOURCE,
+    Approval,
+    PositionApproval,
+    PositionMove,
+)
 from .fetch.yields import TB_SOURCE, YieldRead
 from .store import Store, iso, parse_iso, utc_now
 
@@ -38,6 +43,9 @@ RULE_BELOW_TBILL = "yield_below_tbill"
 RULE_GAS = "gas_cost_share"
 RULE_APPROVAL = "new_token_approval"
 RULE_POSITION_MOVED = "lp_position_moved"
+RULE_LP_APPROVAL = "lp_position_approval"
+RULE_LP_VALUE_DROP = "lp_value_drop_24h"
+RULE_WALLET_BALANCE_DROP = "wallet_balance_drop"
 
 YIELD_AVG_DAYS = 30          # the window a venue's own average comes from
 YIELD_AVG_MIN_DAYS = 20      # daily reads before that average means anything
@@ -553,6 +561,128 @@ def _watchlist_events(
     return events, Armed(rule, bool(checked), "; ".join(waiting) if not checked else "")
 
 
+def _lp_value_events(
+    cfg: Config, store: Store, positions: list[Position]
+) -> tuple[list[Event], Armed]:
+    """Alert when a position loses value faster than its fee income explains.
+
+    The comparison is against the position's own value 24h ago. Fee income is
+    the growth in uncollected fees over the same window. A price move can still
+    cause this; the message says so and names the pool and position to inspect.
+    """
+    rule = RULE_LP_VALUE_DROP
+    if not positions:
+        return [], Armed(rule, False, "no lp position state this run")
+    th = cfg.thresholds
+    at_now = utc_now()
+    cutoff = iso(parse_iso(at_now) - timedelta(hours=24))
+    events: list[Event] = []
+    waiting: list[str] = []
+    compared = 0
+    for pos in positions:
+        if pos.value_usd is None:
+            waiting.append(f"#{pos.token_id}: no current value")
+            continue
+        source = f"lp:{pos.pool.lower()}:{pos.token_id}"
+        old = store.snapshot_at_or_before("value_usd", cutoff, source=source)
+        if old is None:
+            waiting.append(f"#{pos.token_id}: needs 24h of position value history")
+            continue
+        drift = parse_iso(at_now) - parse_iso(old["time"])
+        if drift > timedelta(hours=24) + TVL_TOLERANCE:
+            waiting.append(
+                f"#{pos.token_id}: nearest older value is {drift.total_seconds() / 3600:.1f}h old"
+            )
+            continue
+        old_value = float(old["value"])
+        if old_value <= 0:
+            waiting.append(f"#{pos.token_id}: the 24h-ago value is zero")
+            continue
+        compared += 1
+        drop = (old_value - pos.value_usd) / old_value
+        if drop < th.lp_value_drop_24h:
+            continue
+        old_fees = store.snapshot_at_or_before("fees_usd", cutoff, source=source)
+        fee_income = None
+        if old_fees is not None and pos.fees_usd is not None:
+            fee_income = max(0.0, pos.fees_usd - float(old_fees["value"]))
+        if fee_income is not None and (old_value - pos.value_usd) <= fee_income:
+            continue
+        fingerprint = f"lp_value:{pos.token_id}:{int(drop / 0.05)}"
+        if _seen_recently(store, fingerprint, th.cooldown_minutes):
+            continue
+        fee_text = (
+            f", while uncollected fees grew by {_money(fee_income)}"
+            if fee_income is not None
+            else ", and no 24h-ago fee read is stored"
+        )
+        events.append(
+            Event(
+                rule=rule,
+                severity="digest",
+                fingerprint=fingerprint,
+                message=(
+                    f"LP #{pos.token_id} {pos.pair} fell {drop * 100:,.1f}% in 24h\n"
+                    f"{_money(old_value)} to {_money(pos.value_usd)} between {old['time']} "
+                    f"and {at_now}{fee_text}; pool {pos.pool}.\n"
+                    f"The fall is larger than fee income explains. A token price move can "
+                    f"do this, so check the pool and both token prices before treating it "
+                    f"as a loss from the pool itself."
+                ),
+            )
+        )
+    return events, Armed(rule, bool(compared), "; ".join(waiting) if not compared else "")
+
+
+def _wallet_balance_events(
+    cfg: Config,
+    store: Store,
+    balances: dict[str, float] | None,
+    previous: dict[str, tuple[float, str]] | None,
+) -> tuple[list[Event], Armed]:
+    """Speak when a tracked token balance falls between two reads.
+
+    The monitor cannot see whether you signed the transfer, so the message says
+    that plainly. A balance that only moved because the wallet was empty before
+    is not a drop.
+    """
+    rule = RULE_WALLET_BALANCE_DROP
+    if balances is None:
+        return [], Armed(rule, False, "balances unavailable this run")
+    if not previous:
+        return [], Armed(rule, False, "no earlier balance read to compare")
+    th = cfg.thresholds
+    events: list[Event] = []
+    for symbol, current in sorted(balances.items()):
+        old = previous.get(symbol)
+        if old is None:
+            continue
+        old_value, old_time = old
+        if old_value <= 0 or current >= old_value:
+            continue
+        drop = (old_value - current) / old_value
+        if drop < th.wallet_balance_drop_fraction:
+            continue
+        fingerprint = f"wallet_drop:{symbol}:{int(drop / 0.05)}"
+        if _seen_recently(store, fingerprint, th.cooldown_minutes):
+            continue
+        events.append(
+            Event(
+                rule=rule,
+                severity="critical",
+                fingerprint=fingerprint,
+                message=(
+                    f"Wallet {symbol} balance fell {drop * 100:,.1f}%\n"
+                    f"{old_value:,.6g} at {old_time} to {current:,.6g} at {utc_now()}\n"
+                    f"A token balance can fall only when tokens leave the address or the "
+                    f"token is rebased. The monitor cannot tell whether this was your "
+                    f"transaction; check the wallet history if you did not move it."
+                ),
+            )
+        )
+    return events, Armed(rule, True)
+
+
 def watchlist_status(cfg: Config, store: Store) -> Armed:
     """Whether a watchlist rule has a stored price to compare against, for status."""
     rule = RULE_WATCHLIST
@@ -1048,13 +1178,14 @@ def wallet_event_events(
     store: Store,
     approvals: list[Approval],
     moves: list[PositionMove],
+    position_approvals: list[PositionApproval] = (),
 ) -> list[Event]:
-    """Speak once for each new approval and each ownership change, both digest tier.
+    """Speak once for each new approval and each ownership change.
 
-    Neither is in the spec's critical table, so neither jumps the queue: an
-    approval is a standing permission rather than a transfer, and an ownership
-    change can be a stake or an unstake as easily as a loss. The message says
-    which of those the program can and cannot tell apart.
+    An unlimited token approval, an approval over an LP NFT, an operator
+    approval for every LP NFT, and an ownership change are critical: each one
+    can hand control of an asset to another address before the next digest. A
+    bounded token approval and a revoked operator permission stay digest tier.
     """
     events: list[Event] = []
     cooldown = cfg.thresholds.cooldown_minutes
@@ -1074,7 +1205,7 @@ def wallet_event_events(
         events.append(
             Event(
                 rule=RULE_APPROVAL,
-                severity="digest",
+                severity="critical" if approval.unlimited else "digest",
                 fingerprint=fingerprint,
                 message=(
                     f"New approval: {approval.symbol} spendable by {_short(approval.spender)}\n"
@@ -1096,7 +1227,7 @@ def wallet_event_events(
         events.append(
             Event(
                 rule=RULE_POSITION_MOVED,
-                severity="digest",
+                severity="critical",
                 fingerprint=fingerprint,
                 message=(
                     f"LP #{move.token_id} changed owner\n"
@@ -1109,25 +1240,67 @@ def wallet_event_events(
             )
         )
 
+    for position_approval in position_approvals:
+        fingerprint = (
+            f"lp_approval:{position_approval.kind}:{position_approval.token_id}:"
+            f"{position_approval.operator.lower()}:{position_approval.tx.lower()}"
+        )
+        if _seen_recently(store, fingerprint, cooldown):
+            continue
+        short = _short(position_approval.operator)
+        if position_approval.kind == "token":
+            severity = "critical"
+            headline = f"LP #{position_approval.token_id} approved for {short}"
+            meaning = (
+                "An approval lets that address transfer this position NFT. It is a "
+                "permission, not a transfer, but an unexpected approval can move the "
+                "position before you see it."
+            )
+        elif position_approval.approved:
+            severity = "critical"
+            headline = f"LP operator approval: {short} may move all your LP positions"
+            meaning = (
+                "This operator permission covers every position NFT the wallet owns. "
+                "Revoke it if you did not set it yourself."
+            )
+        else:
+            severity = "digest"
+            headline = f"LP operator approval revoked for {short}"
+            meaning = "That address can no longer move your LP position NFTs."
+        events.append(
+            Event(
+                rule=RULE_LP_APPROVAL,
+                severity=severity,
+                fingerprint=fingerprint,
+                message=(
+                    f"{headline}\n"
+                    f"operator {position_approval.operator}, tx {position_approval.tx},"
+                    f" block {position_approval.block}, read {position_approval.observed_at}\n"
+                    f"{meaning}"
+                ),
+            )
+        )
+
     return events
 
 
 def wallet_events_status(cfg: Config, store: Store) -> list[Armed]:
-    """Whether both wallet-history rules have what they need, from stored state alone."""
+    """Whether the wallet-history rules have what they need, from stored state."""
+    rules = (RULE_APPROVAL, RULE_POSITION_MOVED, RULE_LP_APPROVAL)
     if not cfg.wallet_events.enabled:
         reason = "wallet_events is disabled in config.yaml"
-        return [Armed(RULE_APPROVAL, False, reason), Armed(RULE_POSITION_MOVED, False, reason)]
+        return [Armed(rule, False, reason) for rule in rules]
     if not [t for t in cfg.tokens if t.contract]:
         reason = "no token contract in config.yaml"
-        return [Armed(RULE_APPROVAL, False, reason), Armed(RULE_POSITION_MOVED, False, reason)]
+        return [Armed(rule, False, reason) for rule in rules]
     failures = store.failures(WALLET_EVENTS_SOURCE)
     if failures:
         reason = f"log scan failed {failures}x in a row"
-        return [Armed(RULE_APPROVAL, False, reason), Armed(RULE_POSITION_MOVED, False, reason)]
+        return [Armed(rule, False, reason) for rule in rules]
     if store.latest_snapshot("scan_block", source=WALLET_EVENTS_SOURCE) is None:
         reason = "no log scan yet"
-        return [Armed(RULE_APPROVAL, False, reason), Armed(RULE_POSITION_MOVED, False, reason)]
-    return [Armed(RULE_APPROVAL, True), Armed(RULE_POSITION_MOVED, True)]
+        return [Armed(rule, False, reason) for rule in rules]
+    return [Armed(rule, True) for rule in rules]
 
 
 def evaluate(
@@ -1142,7 +1315,10 @@ def evaluate(
     gas: GasRead | None = None,
     approvals: list[Approval] | tuple[()] = (),
     position_moves: list[PositionMove] | tuple[()] = (),
+    position_approvals: list[PositionApproval] | tuple[()] = (),
     wallet_scan: tuple[bool, str] | None = None,
+    balances: dict[str, float] | None = None,
+    previous_balances: dict[str, tuple[float, str]] | None = None,
 ) -> tuple[list[Event], list[Armed]]:
     events: list[Event] = []
 
@@ -1171,6 +1347,14 @@ def evaluate(
     )
     events.extend(health_events)
 
+    value_events, value_state = _lp_value_events(cfg, store, list(positions))
+    events.extend(value_events)
+
+    balance_drop_events, balance_drop_state = _wallet_balance_events(
+        cfg, store, balances, previous_balances
+    )
+    events.extend(balance_drop_events)
+
     watch_events, watch_state = _watchlist_events(cfg, store, quotes)
     events.extend(watch_events)
 
@@ -1180,20 +1364,28 @@ def evaluate(
     gas_event_list, gas_state = gas_events(cfg, store, gas)
     events.extend(gas_event_list)
 
-    events.extend(wallet_event_events(cfg, store, list(approvals), list(position_moves)))
+    events.extend(
+        wallet_event_events(
+            cfg,
+            store,
+            list(approvals),
+            list(position_moves),
+            list(position_approvals),
+        )
+    )
     scan_ok, scan_reason = wallet_scan or (
         False,
         "no wallet log scan this run",
     )
     wallet_states = [
-        Armed(RULE_APPROVAL, scan_ok, "" if scan_ok else scan_reason),
-        Armed(RULE_POSITION_MOVED, scan_ok, "" if scan_ok else scan_reason),
+        Armed(rule, scan_ok, "" if scan_ok else scan_reason)
+        for rule in (RULE_APPROVAL, RULE_POSITION_MOVED, RULE_LP_APPROVAL)
     ]
 
     return events, [
         depeg_state, portfolio_state, balance_state, range_state, near_state,
-        apr_state, *health_states, watch_state, *rate_states, *wallet_states,
-        gas_state,
+        apr_state, *health_states, value_state, balance_drop_state, watch_state,
+        *rate_states, *wallet_states, gas_state,
     ]
 
 

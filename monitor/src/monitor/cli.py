@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import os
 import re
 import sys
+import time
 from collections.abc import Sequence
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -90,6 +92,13 @@ HEAD_MARGIN = 64
 # 100,000 blocks per poll, about 12 hours of chain at 0.45 s per block: a day's
 # backlog clears in about two hourly polls, and a week's takes about 15.
 MAX_CHUNKS_PER_POLL = 10
+# A backlog is normal while catching up. Only a backlog still present after this
+# long turns the heartbeat red; otherwise a week of catch-up would fail every
+# hourly run and hide a real fault behind expected noise.
+WALLET_BACKLOG_FAIL_HOURS = 24.0
+# Leave room inside the workflow's ten-minute limit for the other reads and
+# sends. A slow node stops the wallet scan instead of killing the whole job.
+MAX_SCAN_SECONDS = 420.0
 
 # Assembled at runtime so a plain text search of the source finds no route names.
 FORBIDDEN = ["ord" + "er", "with" + "draw", "trans" + "fer", "appro" + "ve"]
@@ -215,14 +224,26 @@ def _retry_failed(
     return sent, failed
 
 
-def _report_state_age(store: Store) -> None:
-    """Say how old the state this run starts from is, so a cache miss shows up."""
+def _report_state_age(cfg: Config, store: Store) -> str | None:
+    """Say how old the state this run starts from is, so a cache miss shows up.
+
+    In GitHub Actions an empty state database means the cache restore missed
+    or a first-ever run, and a stale one means the restore brought back an old
+    copy. Either resets rule history and can drop the wallet scan position, so
+    it is reported as a gap there, not only printed. The database itself is
+    the evidence: no file check or extra workflow step is needed.
+    """
+    in_actions = os.environ.get("GITHUB_ACTIONS") == "true"
     last = store.last_written()
     if last is None:
-        print("state       empty database (first run, or the cache restore found nothing)")
-        return
+        print("state       empty database (first run, or the state cache restore missed)")
+        return "state (empty database)" if in_actions else None
     age = (parse_iso(utc_now()) - parse_iso(last)).total_seconds() / 3600
     print(f"state       restored database last written {age:.1f}h ago ({last})")
+    limit = max(2.0, 2 * cfg.schedule.poll_minutes / 60)
+    if in_actions and age > limit:
+        return f"state ({age:.1f}h old)"
+    return None
 
 
 # A poll that did not run for longer than this many intervals left a gap in
@@ -260,7 +281,7 @@ def _check_run_gap(cfg: Config, store: Store) -> None:
 
 def cmd_once(cfg: Config) -> int:
     with _open(cfg) as store:
-        _report_state_age(store)
+        state_problem = _report_state_age(cfg, store)
         _check_run_gap(cfg, store)
         _ensure_portfolio_basis(store)
 
@@ -269,7 +290,7 @@ def cmd_once(cfg: Config) -> int:
         # Every read that came back unavailable this run, by name. The heartbeat
         # takes these: a run that could not read its own data reports failure
         # instead of pinging all well, and names what was missing.
-        gaps: list[str] = []
+        gaps: list[str] = [state_problem] if state_problem else []
 
         try:
             quotes, missing = fetch_prices(cfg)
@@ -321,14 +342,20 @@ def cmd_once(cfg: Config) -> int:
         # -- wallet balances ------------------------------------------------
         wallet_source = f"wallet:{cfg.wallet.label}"
         wallet_total: float | None = None
+        balances_seen: dict[str, float] | None = None
+        previous_balances: dict[str, tuple[float, str]] = {}
         observed = utc_now()
         try:
             balances = fetch_balances(cfg)
+            balances_seen = balances
             store.mark_success(wallet_source)
             by_symbol = {q.symbol: q for q in quotes}
             total = 0.0
             priced = 0
             for symbol, amount in sorted(balances.items()):
+                prev = store.latest_snapshot(symbol, source=wallet_source)
+                if prev is not None:
+                    previous_balances[symbol] = (float(prev["value"]), prev["time"])
                 store.record_snapshot(wallet_source, symbol, amount, "TOKEN", observed)
                 quote = by_symbol.get(symbol)
                 if quote:
@@ -354,20 +381,30 @@ def cmd_once(cfg: Config) -> int:
         (
             approvals,
             position_moves,
+            position_approvals,
             wallet_scanned,
             wallet_reason,
             wallet_skipped,
-        ) = _scan_wallet_events(store, cfg, positions)
+            wallet_scanned_to,
+        ) = _scan_wallet_events(store, cfg, _configured_position_ids(cfg))
         if not wallet_scanned and cfg.wallet_events.enabled:
             gaps.append("wallet logs")
         elif wallet_skipped:
-            # Blocks still waiting behind the per-poll cap are as much a gap as a
-            # failed read for this run: the digest must name them and the
-            # heartbeat must report the run as failed, or "no new approvals"
-            # would be a claim the scan cannot support yet.
-            gaps.append(
-                f"wallet logs ({wallet_skipped} block(s) not scanned)"
+            # The digest still names the unread blocks through `scan_gap`. The
+            # heartbeat waits: catch-up can take hours and is not itself a fault.
+            since = store.latest_snapshot(
+                "scan_gap_since", source=WALLET_EVENTS_SOURCE
             )
+            backlog_hours = 0.0
+            if since is not None and float(since["value"]) > 0:
+                backlog_hours = (
+                    parse_iso(utc_now()) - parse_iso(since["time"])
+                ).total_seconds() / 3600
+            if backlog_hours >= WALLET_BACKLOG_FAIL_HOURS:
+                gaps.append(
+                    f"wallet logs ({wallet_skipped} block(s) not scanned for "
+                    f"{backlog_hours:.0f}h)"
+                )
         if not lp_complete:
             gaps.append("lp")
         # Only when a position was read: with none to read, no pool figures were
@@ -437,12 +474,19 @@ def cmd_once(cfg: Config) -> int:
             cfg, store, quotes, portfolio, positions, pool_stats, yield_reads, tbill, gas,
             approvals=approvals,
             position_moves=position_moves,
+            position_approvals=position_approvals,
             wallet_scan=(wallet_scanned, wallet_reason),
+            balances=balances_seen,
+            previous_balances=previous_balances,
         )
 
         notifier = Notifier(cfg, store)
         retried, retries_failed = _retry_failed(notifier, store, cfg, events)
         results = notifier.deliver(events)
+        # The boundary moves only after this poll's wallet events are stored
+        # and delivered. A crash before here re-reads the range next poll, so
+        # an approval cannot be lost between reading and alerting.
+        _commit_wallet_scan(store, wallet_scanned_to)
 
         print(f"rules       {len(events)} event(s)")
         for event, delivery, note in results:
@@ -569,29 +613,53 @@ def _read_lp(
     return positions, complete, pool_stats
 
 
-def _scan_wallet_events(
-    store: Store, cfg: Config, positions: list[Position]
-) -> tuple[list, list, bool, str, int]:
-    """Read the wallet's new approvals and position transfers.
+def _configured_position_ids(cfg: Config) -> list[int]:
+    """Every lp position id config names, whether or not this poll read it.
 
-    Returns (approvals, moves, scanned, reason, pending). `scanned` is False when
-    the range was not read, so both rules report disarmed instead of silent.
-    `pending` counts blocks the per-poll chunk cap left for the next poll: the
-    scan succeeded as far as it went, but it is not complete, and callers must
-    treat that as a gap rather than as "nothing happened".
+    The log watch can check ownership over the same block range even when the
+    position read failed, so an unread position must not silently drop out of
+    the ownership check.
+    """
+    return [
+        int(venue["token_id"])
+        for venue in cfg.venues
+        if str(venue.get("kind", "")).lower() == "lp" and venue.get("token_id")
+    ]
+
+
+def _commit_wallet_scan(store: Store, scanned_to: int | None) -> None:
+    """Advance the stored boundary after the events up to it were delivered."""
+    if scanned_to is None:
+        return
+    store.replace_snapshot(
+        WALLET_EVENTS_SOURCE, "scan_block", scanned_to, "BLOCK", utc_now()
+    )
+
+
+def _scan_wallet_events(
+    store: Store, cfg: Config, position_ids: list[int]
+) -> tuple[list, list, list, bool, str, int, int | None]:
+    """Read the wallet's new approvals and position changes.
+
+    Returns (approvals, moves, position_approvals, scanned, reason, pending,
+    scanned_to). `scanned` is False when the range was not read, so the rules
+    report disarmed instead of silent. `pending` counts blocks the per-poll
+    chunk cap left for the next poll. `scanned_to` is the last block this call
+    read, when any; the caller stores it as the new boundary only after the
+    events are delivered.
     """
     settings = cfg.wallet_events
     if not settings.enabled:
         print("wallet logs wallet_events is disabled in config.yaml")
-        return [], [], False, "wallet_events is disabled in config.yaml", 0
+        return [], [], [], False, "wallet_events is disabled in config.yaml", 0, None
 
-    token_ids = [pos.token_id for pos in positions]
+    token_ids = position_ids
     try:
         head = latest_block(settings)
     except Exception as exc:  # noqa: BLE001 - any failure here is an unread range
         failures = store.mark_failure(WALLET_EVENTS_SOURCE, str(exc))
         print(f"wallet logs unavailable as of {utc_now()} ({exc}) [{failures} in a row]")
-        return [], [], False, str(exc), 0
+        return [], [], [], False, str(exc), 0, None
 
     # Stop short of the head so the range is valid on whichever node answers the
     # log query, not only on the one that reported the head.
@@ -611,13 +679,13 @@ def _scan_wallet_events(
             f" ({len([t for t in cfg.tokens if t.contract])} token contract(s),"
             f" {len(token_ids)} position(s))"
         )
-        return [], [], True, "", 0
+        return [], [], [], True, "", 0, None
 
     first = int(previous["value"]) + 1
     if first > to_block:
         store.mark_success(WALLET_EVENTS_SOURCE)
         print(f"wallet logs no new block since {previous['value']}")
-        return [], [], True, "", 0
+        return [], [], [], True, "", 0, None
 
     # Catch up in chunks no larger than lookback_blocks, storing the boundary
     # after each one. A long gap is therefore read, not clamped away, and a chunk
@@ -626,12 +694,22 @@ def _scan_wallet_events(
     # what is left over becomes the pending count the digest names.
     approvals: list = []
     moves: list = []
+    position_approvals: list = []
     cursor = first
     chunks = 0
+    deadline = time.monotonic() + MAX_SCAN_SECONDS
     while cursor <= to_block and chunks < MAX_CHUNKS_PER_POLL:
+        if time.monotonic() >= deadline:
+            print(
+                "wallet logs scan time budget reached; the rest is left for "
+                "the next poll"
+            )
+            break
         stop = min(cursor + settings.lookback_blocks - 1, to_block)
         try:
-            new_approvals, new_moves = scan_wallet_events(cfg, token_ids, cursor, stop)
+            new_approvals, new_moves, new_position_approvals = scan_wallet_events(
+                cfg, token_ids, cursor, stop, deadline=deadline
+            )
         except WalletEventsError as exc:
             failures = store.mark_failure(WALLET_EVENTS_SOURCE, str(exc))
             print(
@@ -640,12 +718,14 @@ def _scan_wallet_events(
             )
             # Events from the chunks that were read are still returned: the
             # failure is about the range after them, not about what was read.
-            return approvals, moves, False, str(exc), 0
+            # The caller advances the boundary to last_read after delivery.
+            last_read = cursor - 1
+            return approvals, moves, position_approvals, False, str(exc), 0, (
+                last_read if last_read >= first else None
+            )
         approvals.extend(new_approvals)
         moves.extend(new_moves)
-        store.replace_snapshot(
-            WALLET_EVENTS_SOURCE, "scan_block", stop, "BLOCK", utc_now()
-        )
+        position_approvals.extend(new_position_approvals)
         cursor = stop + 1
         chunks += 1
 
@@ -665,12 +745,22 @@ def _scan_wallet_events(
     store.replace_snapshot(
         WALLET_EVENTS_SOURCE, "scan_gap", pending, "BLOCK", utc_now()
     )
+    if pending:
+        since = store.latest_snapshot("scan_gap_since", source=WALLET_EVENTS_SOURCE)
+        if since is None or float(since["value"]) <= 0:
+            store.replace_snapshot(
+                WALLET_EVENTS_SOURCE, "scan_gap_since", 1, "STAMP", utc_now()
+            )
+    else:
+        store.replace_snapshot(
+            WALLET_EVENTS_SOURCE, "scan_gap_since", 0, "STAMP", utc_now()
+        )
     store.mark_success(WALLET_EVENTS_SOURCE)
     print(
         f"wallet logs blocks {first}-{last_read}: {len(approvals)} new approval(s),"
         f" {len(moves)} position owner change(s)"
     )
-    return approvals, moves, True, "", pending
+    return approvals, moves, position_approvals, True, "", pending, last_read
 
 
 def _source_parts(source: str) -> tuple[str, int] | None:
@@ -1097,6 +1187,15 @@ def _proxy_state() -> str:
 DIGEST_STALE_HOURS = 26.0   # one digest a day, plus two hours of slack
 
 
+def _digest_heartbeat(failed: bool = False) -> None:
+    """Report this digest attempt to its own check, separate from the poll's."""
+    problem = heartbeat.ping(env_var=heartbeat.DIGEST_ENV_VAR, failed=failed)
+    if problem:
+        print(f"heartbeat   not sent ({problem})")
+    elif heartbeat.heartbeat_url(heartbeat.DIGEST_ENV_VAR):
+        print(f"heartbeat   sent{' /fail' if failed else ''} (digest)")
+
+
 def last_digest(store: Store) -> tuple[str, float] | None:
     """When a digest was last sent from here and how many hours ago, or None.
 
@@ -1183,11 +1282,23 @@ def cmd_digest(
     a digest already left in the last day.
     """
     with _open(cfg) as store:
+        state_problem = _report_state_age(cfg, store)
         if if_due:
             due, why = digest_due(cfg, store)
             if not due:
                 print(f"digest          not due: {why}")
                 return 0
+
+        # An empty state in a scheduled job means the cache restore missed or
+        # lost its history; there is nothing safe to summarise, and the digest
+        # heartbeat must go red rather than stay silent. A merely old state is
+        # still summarised: the stalled note in the digest names its age.
+        if state_problem and store.last_written() is None:
+            _digest_heartbeat(failed=True)
+            return _fail(
+                f"state is empty ({state_problem}); no digest sent, check the"
+                " state cache"
+            )
 
         # A send that failed is tried again here while it is still news, so the
         # digest is the retry path as well as the daily summary.
@@ -1210,6 +1321,7 @@ def cmd_digest(
 
         notifier = Notifier(cfg, store)
         if not notifier.configured:
+            _digest_heartbeat(failed=True)
             return _fail(
                 "TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID are not set in monitor/.env"
             )
@@ -1221,6 +1333,7 @@ def cmd_digest(
         try:
             notifier.send_text(body)
         except NotifyError as exc:
+            _digest_heartbeat(failed=True)
             return _fail(str(exc))
 
         # One message for all the held alerts it carries, so it spends one slot.
@@ -1236,6 +1349,7 @@ def cmd_digest(
         if proposals:
             mark_seen(store, proposals)
 
+        _digest_heartbeat()
         why = f"{how}" + (f", {note}" if note else "")
         print(
             f"digest          sent at {utc_now()}: {len(pending)} held alert(s),"
@@ -1510,8 +1624,10 @@ def main(argv: list[str] | None = None) -> int:
     # Only the two scheduled commands: killing `status` or `test-alert` by hand
     # is not the poll failing, and must not turn the check red. Installed here
     # rather than at import, so importing the package never rewires signals.
-    if args.command in ("once", "digest"):
+    if args.command == "once":
         heartbeat.fail_on_terminate()
+    elif args.command == "digest":
+        heartbeat.fail_on_terminate(heartbeat.DIGEST_ENV_VAR)
 
     try:
         cfg = load_config(args.config)
