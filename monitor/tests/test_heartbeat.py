@@ -37,8 +37,10 @@ class Reply:
 
 @pytest.fixture(autouse=True)
 def no_ambient_url(monkeypatch):
-    """A developer's own monitor/.env must not decide what these tests do."""
+    """A developer's own monitor/.env or CI's GITHUB_ACTIONS must not decide
+    what these tests do. A test that wants the Actions gap sets the variable."""
     monkeypatch.delenv(heartbeat.ENV_VAR, raising=False)
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
 
 
 def test_unset_url_skips_without_asking_anyone(monkeypatch):
