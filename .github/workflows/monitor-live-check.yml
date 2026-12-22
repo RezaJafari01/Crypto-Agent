@@ -41,6 +41,9 @@ jobs:
           # The loader needs one id per lp venue, and this job reads every lp
           # position to confirm the count, so it needs the ids too.
           MONITOR_LP_TOKEN_IDS: ${{ secrets.MONITOR_LP_TOKEN_IDS }}
+          # Optional: the same keyed or archive log endpoint the poll uses, so
+          # the live check asks the endpoint the watch depends on.
+          MONITOR_WALLET_EVENTS_RPC_URL: ${{ secrets.MONITOR_WALLET_EVENTS_RPC_URL }}
         run: PYTHONPATH=src python -m monitor.livecheck
 
       # It runs from the repo root so it still works when checkout fails.

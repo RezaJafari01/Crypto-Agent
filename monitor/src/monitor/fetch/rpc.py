@@ -56,40 +56,56 @@ def endpoint() -> str:
     return (os.environ.get("BSC_RPC_URL") or "").strip() or DEFAULT_RPC
 
 
-def call(url: str, method: str, params: list, timeout: float, retries: int = 1) -> str:
-    """Return the hex result of one read, retrying transport and node errors."""
-    if method not in READ_METHODS:
-        raise RpcError(f"refusing a non-read rpc method: {method}")
+def _rpc(url: str, method: str, params: list, timeout: float, retries: int):
+    """Send one read and return the JSON reply, retrying transport and node errors.
 
+    Failure text never includes the endpoint URL. requests puts the URL in its
+    exception messages, and a keyed endpoint keeps its key there; this text is
+    printed to the poll log and stored in the state database.
+    """
     body = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
-    last: Exception | None = None
+    last = "no attempt"
 
     for attempt in range(retries + 1):
         try:
             resp = requests.post(
                 url, json=body, timeout=timeout, headers={"User-Agent": USER_AGENT}
             )
-            resp.raise_for_status()
-            payload = resp.json()
-        except Exception as exc:  # noqa: BLE001 - any transport or parse failure is a missing read
-            last = exc
-            if attempt < retries:
-                time.sleep(1.5 * (attempt + 1))
-            continue
+        except Exception as exc:  # noqa: BLE001 - any transport failure is a missing read
+            last = type(exc).__name__
+        else:
+            if resp.status_code >= 400:
+                last = f"HTTP {resp.status_code}"
+            else:
+                try:
+                    payload = resp.json()
+                except ValueError as exc:
+                    last = str(exc)
+                else:
+                    if isinstance(payload, dict) and payload.get("error"):
+                        detail = payload["error"].get("message") or payload["error"]
+                        if attempt < retries and _retryable(str(detail)):
+                            last = f"bsc rpc {method} error: {detail}"
+                        else:
+                            raise RpcError(f"bsc rpc {method} error: {detail}")
+                    else:
+                        return payload
+        if attempt < retries:
+            time.sleep(1.5 * (attempt + 1))
 
-        if isinstance(payload, dict) and payload.get("error"):
-            detail = payload["error"].get("message") or payload["error"]
-            if attempt < retries and _retryable(str(detail)):
-                last = RpcError(f"bsc rpc {method} error: {detail}")
-                time.sleep(1.5 * (attempt + 1))
-                continue
-            raise RpcError(f"bsc rpc {method} error: {detail}")
-        result = payload.get("result") if isinstance(payload, dict) else None
-        if not isinstance(result, str) or not result.startswith("0x"):
-            raise RpcError(f"bsc rpc {method} returned no hex result")
-        return result
+    raise RpcError(f"bsc rpc {method} failed: {last}")
 
-    raise RpcError(f"bsc rpc {method} failed: {type(last).__name__}: {last}")
+
+def call(url: str, method: str, params: list, timeout: float, retries: int = 1) -> str:
+    """Return the hex result of one read, retrying transport and node errors."""
+    if method not in READ_METHODS:
+        raise RpcError(f"refusing a non-read rpc method: {method}")
+
+    payload = _rpc(url, method, params, timeout, retries)
+    result = payload.get("result") if isinstance(payload, dict) else None
+    if not isinstance(result, str) or not result.startswith("0x"):
+        raise RpcError(f"bsc rpc {method} returned no hex result")
+    return result
 
 
 def logs(
@@ -110,44 +126,16 @@ def logs(
     if "eth_getLogs" not in READ_METHODS:
         raise RpcError("refusing a non-read rpc method: eth_getLogs")
 
-    body = {
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "eth_getLogs",
-        "params": [
-            {
-                "address": address,
-                "fromBlock": hex(from_block),
-                "toBlock": hex(to_block),
-                "topics": topics,
-            }
-        ],
-    }
-    last: Exception | None = None
-
-    for attempt in range(retries + 1):
-        try:
-            resp = requests.post(
-                url, json=body, timeout=timeout, headers={"User-Agent": USER_AGENT}
-            )
-            resp.raise_for_status()
-            payload = resp.json()
-        except Exception as exc:  # noqa: BLE001 - any transport or parse failure is a missing read
-            last = exc
-            if attempt < retries:
-                time.sleep(1.5 * (attempt + 1))
-            continue
-
-        if isinstance(payload, dict) and payload.get("error"):
-            detail = payload["error"].get("message") or payload["error"]
-            if attempt < retries and _retryable(str(detail)):
-                last = RpcError(f"bsc rpc eth_getLogs error: {detail}")
-                time.sleep(1.5 * (attempt + 1))
-                continue
-            raise RpcError(f"bsc rpc eth_getLogs error: {detail}")
-        result = payload.get("result") if isinstance(payload, dict) else None
-        if not isinstance(result, list):
-            raise RpcError("bsc rpc eth_getLogs returned no log list")
-        return result
-
-    raise RpcError(f"bsc rpc eth_getLogs failed: {type(last).__name__}: {last}")
+    params = [
+        {
+            "address": address,
+            "fromBlock": hex(from_block),
+            "toBlock": hex(to_block),
+            "topics": topics,
+        }
+    ]
+    payload = _rpc(url, "eth_getLogs", params, timeout, retries)
+    result = payload.get("result") if isinstance(payload, dict) else None
+    if not isinstance(result, list):
+        raise RpcError("bsc rpc eth_getLogs returned no log list")
+    return result

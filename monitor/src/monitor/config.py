@@ -7,6 +7,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import yaml
 from dotenv import load_dotenv
@@ -24,6 +25,10 @@ ADDRESS_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
 # empty slot config.yaml leaves for it.
 WALLET_ADDRESS_ENV = "MONITOR_WALLET_ADDRESS"
 LP_TOKEN_IDS_ENV = "MONITOR_LP_TOKEN_IDS"
+# A keyed RPC endpoint for the wallet-log watch. The key lives in the URL on
+# most providers, so this comes from the environment and replaces the plain
+# public URL in config.yaml when set.
+WALLET_EVENTS_RPC_ENV = "MONITOR_WALLET_EVENTS_RPC_URL"
 # A key named like this in config.yaml is a hard error: secrets belong in .env.
 SECRET_KEY_RE = re.compile(
     r"(api[_-]?key|apikey|secret|private[_-]?key|passphrase|mnemonic|seed[_-]?phrase|bot[_-]?token)",
@@ -109,8 +114,10 @@ class DigestSettings:
 class WalletEvents:
     """Where the wallet's approval and position-ownership logs are read.
 
-    A separate endpoint because the default RPC refuses eth_getLogs outright;
-    this one serves a query that names a contract and a small block range.
+    A separate endpoint because the default RPC refuses eth_getLogs outright.
+    A keyless endpoint serves only a recent window of blocks; a keyed or archive
+    URL set in MONITOR_WALLET_EVENTS_RPC_URL replaces this value and can read
+    an older boundary again.
     """
 
     enabled: bool = True
@@ -508,9 +515,29 @@ def load_config(path: str | os.PathLike | None = None) -> Config:
     events_raw = raw.get("wallet_events") or {}
     if not isinstance(events_raw, dict):
         raise ConfigError("wallet_events must be a mapping")
-    events_url = str(events_raw.get("rpc_url") or WalletEvents.rpc_url).strip()
-    if not re.match(r"^https?://", events_url):
+    config_events_url = str(events_raw.get("rpc_url") or WalletEvents.rpc_url).strip()
+    if not re.match(r"^https?://", config_events_url):
         raise ConfigError("wallet_events.rpc_url must be an http(s) URL")
+    # config.yaml is public. A query string, user info or a long path segment
+    # (where providers put keys) is refused there; a plain path such as
+    # /bnb/public stays allowed. A keyed URL belongs in the environment secret.
+    parts = urlsplit(config_events_url)
+    if (
+        parts.username
+        or parts.password
+        or parts.query
+        or any(len(segment) >= 20 for segment in parts.path.split("/"))
+    ):
+        raise ConfigError(
+            "wallet_events.rpc_url in config.yaml must not carry a key; "
+            f"set the keyed URL in {WALLET_EVENTS_RPC_ENV} instead"
+        )
+    events_url = config_events_url
+    env_events_url = os.environ.get(WALLET_EVENTS_RPC_ENV, "").strip()
+    if env_events_url:
+        if not re.match(r"^https?://", env_events_url):
+            raise ConfigError(f"{WALLET_EVENTS_RPC_ENV} must be an http(s) URL")
+        events_url = env_events_url
     lookback = int(events_raw.get("lookback_blocks") or WalletEvents.lookback_blocks)
     if not 50 <= lookback <= 100_000:
         raise ConfigError("wallet_events.lookback_blocks must be between 50 and 100000")

@@ -70,6 +70,7 @@ def config_file(tmp_path, monkeypatch):
     monkeypatch.setattr("monitor.config.ENV_PATH", tmp_path / "absent.env")
     monkeypatch.delenv("MONITOR_WALLET_ADDRESS", raising=False)
     monkeypatch.delenv("MONITOR_LP_TOKEN_IDS", raising=False)
+    monkeypatch.delenv("MONITOR_WALLET_EVENTS_RPC_URL", raising=False)
     path = tmp_path / "config.yaml"
     path.write_text(CONFIG, encoding="utf-8")
     return path
@@ -175,6 +176,14 @@ def _with_yields(config_file, body: str):
     return config_file
 
 
+def _with_wallet_events(config_file, body: str):
+    """The same config with a `wallet_events:` section appended."""
+    config_file.write_text(
+        CONFIG + "\nwallet_events:\n  enabled: true\n" + body, encoding="utf-8"
+    )
+    return config_file
+
+
 def test_the_bill_sources_keep_the_order_given(config_file, monkeypatch):
     """The first name is the one asked first: that is the whole point of the list."""
     monkeypatch.setenv("MONITOR_WALLET_ADDRESS", ADDRESS)
@@ -205,6 +214,73 @@ def test_an_unusable_bill_source_list_is_refused(config_file, monkeypatch, body)
         load_config(path)
 
     assert "tbill_sources" in str(exc.value)
+
+
+def test_a_keyed_log_endpoint_comes_from_the_environment(config_file, monkeypatch):
+    monkeypatch.setenv("MONITOR_WALLET_ADDRESS", ADDRESS)
+    monkeypatch.setenv("MONITOR_LP_TOKEN_IDS", ",".join(str(i) for i in IDS))
+    keyed = "https://bsc-mainnet.nodereal.io/v1/secret-key-123"
+    monkeypatch.setenv("MONITOR_WALLET_EVENTS_RPC_URL", f"  {keyed}\n")
+
+    cfg = load_config(config_file)
+
+    assert cfg.wallet_events.rpc_url == keyed
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://bsc-mainnet.nodereal.io/v1/64a9df0874fb4a93b9d0a3849de012d3",
+        "https://rpc.example/?key=secret-key-123",
+        "https://user:pass@rpc.example/",
+    ],
+)
+def test_a_keyed_log_endpoint_in_the_public_config_is_refused(
+    config_file, monkeypatch, url
+):
+    monkeypatch.setenv("MONITOR_WALLET_ADDRESS", ADDRESS)
+    monkeypatch.setenv("MONITOR_LP_TOKEN_IDS", ",".join(str(i) for i in IDS))
+    path = _with_wallet_events(config_file, f"  rpc_url: {url}\n")
+
+    with pytest.raises(ConfigError) as exc:
+        load_config(path)
+
+    message = str(exc.value)
+    assert "MONITOR_WALLET_EVENTS_RPC_URL" in message
+    assert "64a9df" not in message
+    assert "secret-key-123" not in message
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://bsc.publicnode.com",
+        "https://rpc.nodeflare.app/bnb/public",
+        "https://bsc.blockrazor.xyz/maxbackrun",
+    ],
+)
+def test_a_public_log_endpoint_with_a_path_is_allowed(config_file, monkeypatch, url):
+    monkeypatch.setenv("MONITOR_WALLET_ADDRESS", ADDRESS)
+    monkeypatch.setenv("MONITOR_LP_TOKEN_IDS", ",".join(str(i) for i in IDS))
+    path = _with_wallet_events(config_file, f"  rpc_url: {url}\n")
+
+    cfg = load_config(path)
+
+    assert cfg.wallet_events.rpc_url == url
+
+
+@pytest.mark.parametrize("bad", ["not-a-url", "ws://bsc.example"])
+def test_a_bad_log_endpoint_override_is_refused(config_file, monkeypatch, bad):
+    monkeypatch.setenv("MONITOR_WALLET_ADDRESS", ADDRESS)
+    monkeypatch.setenv("MONITOR_LP_TOKEN_IDS", ",".join(str(i) for i in IDS))
+    monkeypatch.setenv("MONITOR_WALLET_EVENTS_RPC_URL", bad)
+
+    with pytest.raises(ConfigError) as exc:
+        load_config(config_file)
+
+    message = str(exc.value)
+    assert "MONITOR_WALLET_EVENTS_RPC_URL" in message
+    assert bad not in message
 
 
 def test_an_address_still_in_the_file_still_works(tmp_path, monkeypatch):

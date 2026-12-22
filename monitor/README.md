@@ -202,6 +202,11 @@ rule stays quiet; the figure is printed by every poll and by `monitor status`.
       lookback_blocks: 10000
       retries: 4
 
+`rpc_url` must be a plain public URL. The loader refuses a query string, user
+info or a path segment of 20+ characters (where providers put keys). Put a keyed
+or archive URL in `MONITOR_WALLET_EVENTS_RPC_URL` instead: a GitHub secret in
+Actions, or a line in `monitor/.env`. When set, it replaces `rpc_url`.
+
 Each poll reads two kinds of event log and turns either into a digest-tier alert:
 
 * a new approval on any token contract listed in `tokens`, where the wallet is
@@ -220,6 +225,13 @@ this block names its own RPC. Public endpoints also refuse a network-wide scan,
 so only the contracts in `tokens` are watched; an approval on any other token is
 outside this watch, and the alert text says which contracts were checked rather
 than implying the whole address is covered.
+
+PublicNode's free endpoint serves `eth_getLogs` only for ranges that start
+within about 9,800 blocks of the head (measured 2026-12-22); a deeper range is
+refused with HTTP 403. An hourly poll spans about 8,000 blocks, so one delayed
+poll can strand the stored boundary past that window. A keyed archive endpoint
+set in `MONITOR_WALLET_EVENTS_RPC_URL` (NodeReal, key in the URL path, is one)
+reads it again; a six-day backlog clears in about 17 hourly polls.
 
 The first scan records the current block as the boundary and sends nothing: an
 approval from last month is history, not news. Every later scan starts one block
