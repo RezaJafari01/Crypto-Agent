@@ -104,9 +104,13 @@ watchlist:
 # token is outside this watch and is not claimed otherwise.
 wallet_events:
   enabled: true
+  # A plain public URL only: a keyed or archive URL goes in the
+  # MONITOR_WALLET_EVENTS_RPC_URL secret and replaces this value when set.
+  # PublicNode's free endpoint serves eth_getLogs only down to about 9,800
+  # blocks behind the head (measured 2026-12-22); deeper ranges get HTTP 403.
   rpc_url: https://bsc.publicnode.com
-  # Large enough to catch a backlog in two hourly polls; publicnode caps one
-  # eth_getLogs query at 10,000 blocks and some of its nodes prune old history.
+  # One eth_getLogs query asks for at most this many blocks; publicnode caps
+  # a query at 10,000.
   lookback_blocks: 10000
   timeout_seconds: 20
   retries: 4                       # retry pruned-history answers on another node

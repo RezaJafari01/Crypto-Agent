@@ -27,6 +27,7 @@ REQUIRED = {
         "MONITOR_WALLET_ADDRESS",
         "MONITOR_LP_TOKEN_IDS",
         "HEARTBEAT_URL",
+        "MONITOR_WALLET_EVENTS_RPC_URL",
     ),
     "monitor-digest.yml": (
         "TELEGRAM_BOT_TOKEN",
@@ -39,6 +40,7 @@ REQUIRED = {
         "TELEGRAM_BOT_TOKEN",
         "MONITOR_WALLET_ADDRESS",
         "MONITOR_LP_TOKEN_IDS",
+        "MONITOR_WALLET_EVENTS_RPC_URL",
     ),
 }
 
