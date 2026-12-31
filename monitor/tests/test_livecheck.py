@@ -13,8 +13,10 @@ No network: every check that reads a live endpoint is replaced here.
 from __future__ import annotations
 
 import dataclasses
+import json
 
 import pytest
+import websocket
 
 from monitor import livecheck
 from monitor.fetch.lp import LPFetchError
@@ -57,6 +59,7 @@ def quiet_checks(monkeypatch, cfg):
     monkeypatch.setattr(livecheck, "check_wallet_logs", lambda _cfg: ("ok", "0 logs"))
     monkeypatch.setattr(livecheck, "check_tbill", lambda _cfg: ("ok", "3-month bill 3.85%"))
     monkeypatch.setattr(livecheck, "check_positions", lambda _cfg: ("ok", "4 of 4 lp positions read"))
+    monkeypatch.setattr(livecheck, "check_stream", lambda _cfg: ("ok", "stream ok"))
     monkeypatch.setattr(livecheck, "check_telegram", lambda: ("skip", "no token"))
 
 
@@ -217,3 +220,105 @@ def test_a_position_failure_turns_the_job_red(monkeypatch, quiet_checks, capsys)
 
     assert livecheck.main() == 1
     assert "::error::lp positions: 1 of 4 lp positions read: x" in capsys.readouterr().out
+
+
+# ------------------------------------------------------------------ stream
+SWAP_TOPIC = "0x19b47279256b2a23a1665c810c8d55a1758940ee09377d4f8d26497a3577dc83"
+
+
+def _swap_notification(tick=4391):
+    data = "0x" + ("0" * 64) * 4 + f"{tick:064x}" + ("0" * 64) * 2
+    return json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "method": "eth_subscription",
+            "params": {"result": {"topics": [SWAP_TOPIC], "data": data}},
+        }
+    )
+
+
+class FakeStreamSocket:
+    """A websocket that answers the subscribe call, then plays its replies."""
+
+    def __init__(self, replies=(), refuse=False):
+        self.replies = list(replies)
+        self.refuse = refuse
+        self.sent = []
+        self.closed = False
+
+    def send(self, text):
+        self.sent.append(text)
+
+    def settimeout(self, value):
+        pass
+
+    def recv(self):
+        if self.refuse or not self.replies:
+            raise websocket.WebSocketTimeoutException("timeout")
+        return self.replies.pop(0)
+
+    def close(self):
+        self.closed = True
+
+
+def test_stream_check_reports_a_swap_frame(cfg, monkeypatch, position):
+    socket = FakeStreamSocket(
+        [
+            json.dumps({"jsonrpc": "2.0", "id": 1, "result": "0xsub"}),
+            _swap_notification(),
+        ]
+    )
+    monkeypatch.setattr(livecheck, "fetch_positions", lambda _cfg: ([position()], []))
+    monkeypatch.setattr(livecheck.websocket, "create_connection", lambda *a, **k: socket)
+
+    state, detail = livecheck.check_stream(cfg)
+
+    assert state == "ok"
+    assert detail.startswith("subscribed and saw a Swap frame via wss://")
+    assert socket.closed
+
+
+def test_stream_check_warns_when_the_socket_stays_quiet(cfg, monkeypatch, position):
+    socket = FakeStreamSocket(
+        [json.dumps({"jsonrpc": "2.0", "id": 1, "result": "0xsub"})],
+    )
+    monkeypatch.setattr(livecheck, "STREAM_FRAME_SECONDS", 0.05)
+    monkeypatch.setattr(livecheck, "fetch_positions", lambda _cfg: ([position()], []))
+    monkeypatch.setattr(livecheck.websocket, "create_connection", lambda *a, **k: socket)
+
+    state, detail = livecheck.check_stream(cfg)
+
+    assert state == "warn"
+    assert "saw no Swap frame" in detail
+    assert "may be silent" in detail
+
+
+def test_stream_check_fails_when_every_endpoint_refuses(cfg, monkeypatch, position):
+    def refuse(*args, **kwargs):
+        raise OSError("connection refused at wss://bsc.drpc.org/secret-key")
+
+    monkeypatch.setattr(livecheck, "fetch_positions", lambda _cfg: ([position()], []))
+    monkeypatch.setattr(livecheck.websocket, "create_connection", refuse)
+
+    state, detail = livecheck.check_stream(cfg)
+
+    assert state == "fail"
+    assert "stream could not subscribe:" in detail
+    assert "OSError: connection refused" in detail
+    assert "secret-key" not in detail
+
+
+def test_stream_check_is_skipped_when_disabled(cfg, monkeypatch):
+    cfg = dataclasses.replace(
+        cfg, lp_stream=dataclasses.replace(cfg.lp_stream, enabled=False)
+    )
+
+    def no_fetch(_cfg):
+        raise AssertionError("fetch_positions must not run when the stream is off")
+
+    monkeypatch.setattr(livecheck, "fetch_positions", no_fetch)
+
+    state, detail = livecheck.check_stream(cfg)
+
+    assert state == "skip"
+    assert "lp_stream.enabled is false" in detail

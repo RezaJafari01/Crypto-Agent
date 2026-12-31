@@ -21,13 +21,16 @@ Run it by hand:
 
 from __future__ import annotations
 
+import json
 import os
 import sys
+import time
 
 import requests
+import websocket
 
 from .config import Config, ConfigError, load_config
-from .fetch import rpc, wallet_events
+from .fetch import lp_stream, rpc, wallet_events
 from .fetch.lp import LPFetchError, fetch_positions
 from .fetch.prices import PriceFetchError, fetch_prices
 from .fetch.wallet_events import APPROVAL_TOPIC
@@ -37,6 +40,10 @@ USER_AGENT = "crypto-monitor/0.2 (read-only)"
 TELEGRAM_API = "https://api.telegram.org"
 BSC_CHAIN_ID = 56
 TIMEOUT_SECONDS = 15.0
+# How long the stream check waits for one Swap frame after subscribing. A node
+# can accept the subscription and then never push a frame; 45 seconds is long
+# enough for an active pool to show a trade and short enough for a daily job.
+STREAM_FRAME_SECONDS = 45.0
 
 # (state, detail). State is "ok", "warn", "skip" or "fail".
 Check = tuple[str, str]
@@ -158,6 +165,77 @@ def check_positions(cfg: Config) -> Check:
     return "ok", f"{len(positions)} of {len(venues)} lp positions read"
 
 
+def check_stream(cfg: Config) -> Check:
+    """Subscribe to each pool's Swap logs and wait for one frame.
+
+    The stream is the fastest path for an LP band edge. Its known silent
+    failure is a node that accepts a subscription and never pushes a frame.
+    Endpoints are tried in order; a refusal on all of them fails the check. A
+    subscription that answers but stays quiet for STREAM_FRAME_SECONDS is a
+    warning, not a failure: a quiet pool can be real, but it should show on
+    the run page.
+    """
+    settings = cfg.lp_stream
+    if not settings.enabled:
+        return "skip", "not checked: lp_stream.enabled is false"
+    try:
+        positions, _issues = fetch_positions(cfg)
+    except LPFetchError as exc:
+        return "fail", f"stream not checked, lp read failed: {exc}"
+    pools = sorted(lp_stream.by_pool(positions))
+    if not pools:
+        return "skip", "not checked: no lp position to subscribe to"
+    urls = settings.urls or list(lp_stream.DEFAULT_STREAM_URLS)
+    last = "no endpoint was tried"
+    for url in urls:
+        ws = None
+        try:
+            ws = websocket.create_connection(
+                url,
+                timeout=settings.connect_seconds,
+                header=[f"User-Agent: {lp_stream.USER_AGENT}"],
+            )
+            lp_stream._subscribe(ws, pools)
+            saw_swap = False
+            deadline = time.monotonic() + STREAM_FRAME_SECONDS
+            while time.monotonic() < deadline:
+                ws.settimeout(max(0.1, deadline - time.monotonic()))
+                try:
+                    raw = ws.recv()
+                except websocket.WebSocketTimeoutException:
+                    break
+                try:
+                    message = json.loads(raw)
+                except (TypeError, ValueError):
+                    continue
+                params = message.get("params") if isinstance(message, dict) else None
+                if not isinstance(params, dict) or "result" not in params:
+                    continue
+                if lp_stream.swap_tick(params["result"]) is not None:
+                    saw_swap = True
+                    break
+            if saw_swap:
+                return "ok", (
+                    f"subscribed and saw a Swap frame via {lp_stream.safe_url(url)}"
+                )
+            return "warn", (
+                f"subscribed via {lp_stream.safe_url(url)} but saw no Swap frame"
+                f" in {STREAM_FRAME_SECONDS:.0f}s; the socket may be silent"
+            )
+        except Exception as exc:  # noqa: BLE001 - any failure moves to the next endpoint
+            last = (
+                f"{lp_stream.safe_url(url)}: {type(exc).__name__}:"
+                f" {lp_stream.scrub(exc)}"
+            )
+        finally:
+            if ws is not None:
+                try:
+                    ws.close()
+                except Exception:  # noqa: BLE001 - closing a dead socket may fail
+                    pass
+    return "fail", f"stream could not subscribe: {last}"
+
+
 def check_telegram() -> Check:
     """getMe proves the token and the API host still work, without sending.
 
@@ -203,6 +281,7 @@ def main() -> int:
         ("wallet logs", check_wallet_logs(cfg)),
         ("t-bill", check_tbill(cfg)),
         ("lp positions", check_positions(cfg)),
+        ("stream", check_stream(cfg)),
         ("telegram", check_telegram()),
     ]
 
