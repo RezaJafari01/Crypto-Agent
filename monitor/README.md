@@ -157,8 +157,13 @@ restore finds no file downloads the last upload from the same route before it
 starts. The upload is best effort: a failure prints a warning on the run page
 and does not fail the job, because the cache still holds the state and the
 heartbeat reports the run. An upload above 10 MB is refused. A database with no
-rows is still dropped before the upload step, so an empty state never replaces
-a good backup. The cache stays primary; the KV copy only answers a cache miss.
+rows is dropped before the upload step, and the backup script also rejects a
+file that is not a valid database. The cache stays primary; the KV copy only
+answers a cache miss. A restore checks the downloaded file before it replaces
+the database. If the restore fails, the run starts with no database as before,
+but skips both the cache save and the upload, and the run ends red with the
+normal failure message. The next run then tries the backup again, so a fresh
+database cannot replace a good backup.
 No new repository secret is needed: each job proves who it is with a
 short-lived GitHub OpenID Connect token (`id-token: write`, audience
 `crypto-monitor-state`). The Worker checks the token's signature against

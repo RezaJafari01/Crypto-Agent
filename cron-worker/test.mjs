@@ -312,6 +312,8 @@ test("state tokens with the wrong audience, repo, ref, time or signature are ref
     { repository: "attacker/Crypto-Agent" },
     { ref: "refs/heads/feature" },
     { exp: Math.floor(Date.now() / 1000) - 1 },
+    { exp: undefined },
+    { nbf: Math.floor(Date.now() / 1000) + 3600 },
     { iss: "https://evil.example" },
   ]) {
     const { token, jwks, now } = makeJwt(overrides);
@@ -321,7 +323,22 @@ test("state tokens with the wrong audience, repo, ref, time or signature are ref
       JSON.stringify(overrides),
     );
   }
+  for (const alg of ["none", "HS256"]) {
+    const { token, jwks, now } = makeJwt({}, { alg });
+    assert.equal(
+      await verify_state_token(`Bearer ${token}`, env, jwksFetch(jwks), now),
+      false,
+      `alg ${alg}`,
+    );
+  }
   const { token, jwks, now } = makeJwt();
+  const otherJwks = {
+    keys: jwks.keys.map((key) => ({ ...key, kid: "other-kid" })),
+  };
+  assert.equal(
+    await verify_state_token(`Bearer ${token}`, env, jwksFetch(otherJwks), now),
+    false,
+  );
   assert.equal(
     await verify_state_token(`Bearer ${token.slice(0, -2)}xx`, env, jwksFetch(jwks), now),
     false,

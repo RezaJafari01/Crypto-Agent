@@ -125,8 +125,12 @@ def test_the_state_cache_chain_is_restore_then_run_then_save():
         condition = str(save.get("if", ""))
         assert "always()" in condition, name
         assert f"hashFiles('{path}')" in condition, name
+        assert "steps.validate_state.outcome == 'success'" in condition, name
+        assert "steps.restore_state.outputs.failed != 'true'" in condition, name
         drop = steps[drop_at]
-        assert drop.get("if") == condition, name
+        assert drop.get("id") == "validate_state", name
+        assert "always()" in str(drop.get("if", "")), name
+        assert f"hashFiles('{path}')" in str(drop.get("if", "")), name
         assert "os.remove" in drop["run"], name
 
 
@@ -190,6 +194,8 @@ def test_the_state_backup_restores_on_a_cache_miss_and_uploads_after_a_run():
     for name in ("monitor-alerts.yml", "monitor-digest.yml"):
         wf = workflow(name)
         assert wf["permissions"]["id-token"] == "write", name
+        assert "/state" in wf["env"]["STATE_BACKUP_URL"], name
+        assert wf["env"]["STATE_AUDIENCE"] == "crypto-monitor-state", name
         steps = next(iter(wf["jobs"].values()))["steps"]
         restore_at = next(
             i for i, s in enumerate(steps)
@@ -210,10 +216,24 @@ def test_the_state_backup_restores_on_a_cache_miss_and_uploads_after_a_run():
         assert restore_at < install_at, name
         assert save_at < upload_at, name
         restore, upload = steps[restore_at], steps[upload_at]
-        assert "hashFiles('monitor/data/monitor.db') == ''" in str(restore.get("if", ""))
-        assert "always()" in str(upload.get("if", ""))
-        for step in (restore, upload):
-            assert "/state" in step["env"]["STATE_BACKUP_URL"]
-            assert "ACTIONS_ID_TOKEN_REQUEST_URL" in step["run"]
-            assert "Authorization: Bearer" in step["run"]
-            assert "secrets." not in str(step), f"{name} needs no shared secret"
+        assert restore.get("id") == "restore_state", name
+        assert "hashFiles('monitor/data/monitor.db') == ''" in str(restore.get("if", "")), name
+        assert restore.get("working-directory") == ".", name
+        assert upload.get("working-directory") == ".", name
+        assert "state_backup.py restore monitor/data/monitor.db" in restore["run"], name
+        assert "state_backup.py upload monitor/data/monitor.db" in upload["run"], name
+        condition = str(upload.get("if", ""))
+        assert "always()" in condition, name
+        assert "steps.validate_state.outcome == 'success'" in condition, name
+        assert "steps.restore_state.outputs.failed != 'true'" in condition, name
+        assert "hashFiles('monitor/data/monitor.db')" in condition, name
+        fail_restore_at = next(
+            i for i, s in enumerate(steps)
+            if s.get("name") == "Fail the run after a failed state restore"
+        )
+        assert upload_at < fail_restore_at, name
+        assert "steps.restore_state.outputs.failed == 'true'" in str(
+            steps[fail_restore_at].get("if", "")
+        ), name
+        for value in (restore, upload, wf["env"]):
+            assert "secrets." not in str(value), f"{name} backup needs no shared secret"
