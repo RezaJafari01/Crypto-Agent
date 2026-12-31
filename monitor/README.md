@@ -113,9 +113,13 @@ holds its id as the `STATE` binding. Deploy the Worker before the workflows
 that call the new route and the stream workflow reach `main`, so the first
 dispatch finds its workflow and the backup route exists.
 
-The live check is read-only and slow, and no poll or digest depends on it. Its
-workflow sends a Telegram message when the check fails. Worker tests run from
-the repo root with `node --test cron-worker/test.mjs`.
+The live check is read-only and slow, and no poll or digest depends on it. It
+reads prices, the chain, the approval log node, the 3-month bill, every LP
+position, the Telegram token, and the swap stream. For the stream it subscribes
+to each pool's Swap logs and waits up to 45 seconds for one frame: every
+endpoint refusing fails the check, and a subscription that stays quiet warns on
+the run page. Its workflow sends a Telegram message when the check fails. Worker
+tests run from the repo root with `node --test cron-worker/test.mjs`.
 
 All three scheduled jobs send one Telegram message when their job fails, so a
 crash before the monitor's own heartbeat still reaches the chat. To prove the
