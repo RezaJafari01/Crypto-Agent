@@ -5,6 +5,10 @@ This uses only the Python standard library, so it runs before dependencies are
 installed. Authentication uses the workflow's short-lived GitHub OIDC token.
 The token is never printed.
 
+The Worker keeps two slots: the newest upload and the one before it. A restore
+reads the newest first and falls back to the previous slot when the newest is
+missing, empty or fails its check.
+
 A restore that cannot fetch or validate a backup writes `failed=true` to the
 step output and leaves no database file. The save and upload steps use that
 output to skip the run, so a failed restore cannot overwrite a good backup or
@@ -126,33 +130,63 @@ def _validate_db(path: Path) -> str | None:
         conn.close()
 
 
+def _slot_url(base: str, slot: str) -> str:
+    """The backup URL for a slot; an empty slot means the newest one."""
+    if not slot:
+        return base
+    separator = "&" if "?" in base else "?"
+    return f"{base}{separator}slot={urllib.parse.quote(slot)}"
+
+
 def restore(destination: Path) -> None:
-    """Download and validate the backup. Never raise for a restore failure."""
+    """Download and validate the backup. Never raise for a restore failure.
+
+    The newest slot is tried first. If it is missing or fails its check, the
+    previous slot is tried before the restore is called failed: one bad upload
+    (a stale database from an old cache entry, or one that passes the quick
+    check and is still wrong) does not leave the run with nothing to restore.
+    """
     destination = Path(destination)
     temporary = destination.with_name(destination.name + ".restore")
     try:
         token = _github_token()
-        try:
-            with _open_url(_backup_url(), token=token) as response:
-                body = response.read(MAX_STATE_BYTES + 1)
-        except urllib.error.HTTPError as exc:
-            if exc.code == 404:
-                print("no Worker backup exists yet")
-                _set_output(failed="false", restored="false")
-                return
-            raise RuntimeError(f"download failed: HTTP {exc.code}") from exc
-        if not body:
-            raise RuntimeError("backup is empty")
-        if len(body) > MAX_STATE_BYTES:
-            raise RuntimeError("backup is larger than 10 MB")
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        temporary.write_bytes(body)
-        problem = _validate_db(temporary)
-        if problem:
-            raise RuntimeError(problem)
-        os.replace(temporary, destination)
-        print("state restored from the Worker backup")
-        _set_output(failed="false", restored="true")
+        base = _backup_url()
+        problems: list[str] = []
+        missing = 0
+        for slot in ("", "prev"):
+            try:
+                with _open_url(_slot_url(base, slot), token=token) as response:
+                    body = response.read(MAX_STATE_BYTES + 1)
+            except urllib.error.HTTPError as exc:
+                if exc.code == 404:
+                    missing += 1
+                    continue
+                problems.append(f"download failed: HTTP {exc.code}")
+                continue
+            if not body:
+                problems.append("backup is empty")
+                continue
+            if len(body) > MAX_STATE_BYTES:
+                problems.append("backup is larger than 10 MB")
+                continue
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            temporary.write_bytes(body)
+            problem = _validate_db(temporary)
+            if problem:
+                problems.append(problem)
+                continue
+            os.replace(temporary, destination)
+            if slot == "prev":
+                reason = problems[-1] if problems else "missing"
+                _warn(f"newest backup unusable ({reason}); restored the previous one")
+            print("state restored from the Worker backup")
+            _set_output(failed="false", restored="true")
+            return
+        if missing == 2:
+            print("no Worker backup exists yet")
+            _set_output(failed="false", restored="false")
+            return
+        raise RuntimeError("; ".join(problems) or "no usable backup")
     except Exception as exc:
         _warn(f"state restore failed: {exc}")
         for suffix in ("", ".restore", "-wal", "-shm"):

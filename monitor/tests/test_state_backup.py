@@ -196,3 +196,60 @@ def test_upload_warns_when_there_is_no_oidc_token(tmp_path, monkeypatch, capsys)
     state_backup.upload(tmp_path / "monitor.db")
 
     assert "state backup skipped: no OIDC token request" in capsys.readouterr().out
+
+
+def test_restore_falls_back_to_the_previous_slot_when_the_newest_is_bad(
+    tmp_path, output, monkeypatch, capsys
+):
+    data = make_db(tmp_path / "source.db")
+    calls = []
+
+    def fake_open(url, *, token, method="GET", body=None):
+        calls.append(url)
+        if url == URL:
+            return FakeResponse(b"not a sqlite database")
+        return FakeResponse(data)
+
+    monkeypatch.setattr(state_backup, "_open_url", fake_open)
+    destination = tmp_path / "monitor.db"
+    state_backup.restore(destination)
+
+    assert destination.read_bytes() == data
+    assert calls == [URL, URL + "?slot=prev"]
+    out = capsys.readouterr().out
+    assert (
+        "newest backup unusable (database check failed: file is not a database);"
+        " restored the previous one"
+    ) in out
+    assert "restored=true" in output.read_text(encoding="utf-8")
+
+
+def test_restore_falls_back_when_the_newest_slot_is_missing(
+    tmp_path, output, monkeypatch
+):
+    data = make_db(tmp_path / "source.db")
+
+    def fake_open(url, *, token, method="GET", body=None):
+        if url == URL:
+            raise urllib.error.HTTPError(url, 404, "not found", {}, None)
+        return FakeResponse(data)
+
+    monkeypatch.setattr(state_backup, "_open_url", fake_open)
+    destination = tmp_path / "monitor.db"
+    state_backup.restore(destination)
+
+    assert destination.read_bytes() == data
+    assert "restored=true" in output.read_text(encoding="utf-8")
+
+
+def test_restore_fails_when_both_slots_are_bad(tmp_path, output, monkeypatch, capsys):
+    def fake_open(url, *, token, method="GET", body=None):
+        return FakeResponse(b"not a sqlite database")
+
+    monkeypatch.setattr(state_backup, "_open_url", fake_open)
+    destination = tmp_path / "monitor.db"
+    state_backup.restore(destination)
+
+    assert not destination.exists()
+    assert "state restore failed" in capsys.readouterr().out
+    assert "failed=true" in output.read_text(encoding="utf-8")

@@ -211,7 +211,11 @@ entry.
 The cache is not the only copy. Every poll and digest also uploads the database
 to Workers KV through the Worker's `/state` route, and a run whose cache
 restore finds no file downloads the last upload from the same route before it
-starts. The upload is best effort: a failure prints a warning on the run page
+starts. KV holds two slots: each upload first copies the current newest backup
+to the previous slot, and a restore falls back to that previous slot with a
+run-page warning when the newest one is missing, empty or fails its check, so
+one bad upload does not leave the run with nothing to restore. The upload is
+best effort: a failure prints a warning on the run page
 and does not fail the job, because the cache still holds the state and the
 heartbeat reports the run. An upload above 10 MB is refused and fails the run
 on purpose: that size will not clear by itself, and a backup that stopped

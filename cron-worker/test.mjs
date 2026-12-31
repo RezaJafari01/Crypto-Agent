@@ -423,3 +423,62 @@ test("the state route stores and returns the database only for a valid token", a
   );
   assert.equal(noKv.status, 503);
 });
+
+test("state backup keeps the previous upload in the prev slot", async () => {
+  const { token, jwks } = makeJwt();
+  const fetchJwks = jwksFetch(jwks);
+  const kv = fakeKv();
+  const stateEnv = { ...env, STATE: kv };
+  const url = "https://crypto-monitor-cron.rj-jafaryreza.workers.dev/state";
+  const auth = { Authorization: `Bearer ${token}` };
+  const first = new Uint8Array([1, 1, 1]);
+  const second = new Uint8Array([2, 2, 2]);
+
+  // First upload: nothing was there to keep as the previous slot.
+  const put1 = await state_response(
+    new Request(url, { method: "PUT", headers: auth, body: first }),
+    stateEnv,
+    fetchJwks,
+  );
+  assert.equal(put1.status, 204);
+  const prevMissing = await state_response(
+    new Request(url + "?slot=prev", { headers: auth }),
+    stateEnv,
+    fetchJwks,
+  );
+  assert.equal(prevMissing.status, 404);
+
+  // Second upload: the first body moves to the previous slot.
+  const put2 = await state_response(
+    new Request(url, { method: "PUT", headers: auth, body: second }),
+    stateEnv,
+    fetchJwks,
+  );
+  assert.equal(put2.status, 204);
+  const newest = await state_response(
+    new Request(url, { headers: auth }),
+    stateEnv,
+    fetchJwks,
+  );
+  assert.deepEqual(new Uint8Array(await newest.arrayBuffer()), second);
+  const prev = await state_response(
+    new Request(url + "?slot=prev", { headers: auth }),
+    stateEnv,
+    fetchJwks,
+  );
+  assert.deepEqual(new Uint8Array(await prev.arrayBuffer()), first);
+
+  // Unknown slots and a PUT to a slot are refused.
+  const unknown = await state_response(
+    new Request(url + "?slot=next", { headers: auth }),
+    stateEnv,
+    fetchJwks,
+  );
+  assert.equal(unknown.status, 400);
+  const putPrev = await state_response(
+    new Request(url + "?slot=prev", { method: "PUT", headers: auth, body: first }),
+    stateEnv,
+    fetchJwks,
+  );
+  assert.equal(putPrev.status, 400);
+});

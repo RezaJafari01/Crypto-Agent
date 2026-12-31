@@ -193,8 +193,14 @@ async function alert_failure(env, workflow, detail) {
 const STATE_AUDIENCE = "crypto-monitor-state";
 const OIDC_ISSUER = "https://token.actions.githubusercontent.com";
 const STATE_KEY = "monitor-db";
-// The database is about 1.5 MB; this leaves plenty of room and still refuses
-// an oversized write before it reaches KV (whose value limit is 25 MiB).
+// The upload before the newest one. A PUT copies the current newest body here
+// first, so one bad upload (a stale database restored from an old cache entry,
+// or one that passes the quick check and is still wrong) is never the only
+// copy in KV. A GET with ?slot=prev reads it, which is how a restore falls
+// back when the newest one fails its check.
+const STATE_PREV_KEY = "monitor-db-prev";
+// The database is a few megabytes at the 30-minute poll; this refuses an
+// oversized write before it reaches KV (whose value limit is 25 MiB).
 const MAX_STATE_BYTES = 10 * 1024 * 1024;
 
 function base64url_bytes(part) {
@@ -311,8 +317,18 @@ export async function state_response(
       headers: { "content-type": "text/plain; charset=utf-8" },
     });
   }
+  const slot = new URL(request.url).searchParams.get("slot") || "";
+  if (slot && slot !== "prev") {
+    return new Response("unknown slot\n", {
+      status: 400,
+      headers: { "content-type": "text/plain; charset=utf-8" },
+    });
+  }
   if (request.method === "GET") {
-    const stored = await env.STATE.get(STATE_KEY, { type: "arrayBuffer" });
+    const stored = await env.STATE.get(
+      slot === "prev" ? STATE_PREV_KEY : STATE_KEY,
+      { type: "arrayBuffer" },
+    );
     if (!stored) {
       return new Response("no backup\n", {
         status: 404,
@@ -328,6 +344,12 @@ export async function state_response(
     });
   }
   if (request.method === "PUT") {
+    if (slot) {
+      return new Response("slot is for GET only\n", {
+        status: 400,
+        headers: { "content-type": "text/plain; charset=utf-8" },
+      });
+    }
     const body = await request.arrayBuffer();
     if (!body.byteLength) {
       return new Response("empty body\n", {
@@ -340,6 +362,12 @@ export async function state_response(
         status: 413,
         headers: { "content-type": "text/plain; charset=utf-8" },
       });
+    }
+    // Copy the current newest body to the previous slot before replacing it,
+    // so a bad upload cannot be the only copy in KV.
+    const current = await env.STATE.get(STATE_KEY, { type: "arrayBuffer" });
+    if (current && current.byteLength) {
+      await env.STATE.put(STATE_PREV_KEY, current);
     }
     await env.STATE.put(STATE_KEY, body);
     return new Response(null, { status: 204 });
