@@ -49,6 +49,7 @@ from .fetch.yields import (
     stored_tbill,
 )
 from .notify import SEVERITY_RANK, Notifier, NotifyError, proxy_problem
+from .report import build_report, parse_end
 from .rules import (
     Event,
     RULE_BALANCE,
@@ -277,7 +278,10 @@ def _check_run_gap(cfg: Config, store: Store) -> None:
             store.replace_snapshot(
                 POLL_SOURCE, "run_gap", hours, "HOURS", previous["time"]
             )
-    store.replace_snapshot(POLL_SOURCE, "last_run", 1, "STAMP", now)
+    # Appended, not replaced: the dry-run report reads the run times inside an
+    # unobserved stretch to tell "no poll ran" from "poll ran and every read
+    # failed". Every reader of this marker asks for the latest row.
+    store.record_snapshot(POLL_SOURCE, "last_run", 1, "STAMP", now)
 
 
 def cmd_once(cfg: Config) -> int:
@@ -1385,6 +1389,27 @@ def cmd_digest(
         return 0
 
 
+# -------------------------------------------------------------- report
+def cmd_report(cfg: Config, days: int, end: str | None) -> int:
+    """Score the seven-day dry-run criteria (spec 5.10) from the state database.
+
+    Exit 0 when every criterion passes, 1 when one misses. It only reads the
+    database: no fetch is made, no message is sent.
+    """
+    if days < 1:
+        return _fail("report --days must be at least 1")
+    try:
+        end_at = parse_end(end)
+    except ValueError as exc:
+        return _fail(f"report --end: {exc}")
+    if not cfg.db_path.exists():
+        return _fail(f"report: state database not found: {cfg.db_path}")
+    with _open(cfg) as store:
+        report = build_report(cfg, store, days=days, end=end_at)
+    print(report.text)
+    return 0 if report.passed else 1
+
+
 # --------------------------------------------------------------- watch
 def cmd_watch(cfg: Config, seconds: float | None = None) -> int:
     """Follow the pools' Swap events and alert on them as they happen.
@@ -1632,6 +1657,17 @@ def main(argv: list[str] | None = None) -> int:
     backfill_parser.add_argument(
         "--days", type=int, default=90, help="days of history to load (default 90)"
     )
+    report_parser = sub.add_parser(
+        "report", help="score the 7-day dry-run criteria from the state database"
+    )
+    report_parser.add_argument(
+        "--days", type=int, default=7, help="window length in days (default 7)"
+    )
+    report_parser.add_argument(
+        "--end",
+        default=None,
+        help="window end as a date or ISO UTC time (default now)",
+    )
     watch_parser = sub.add_parser(
         "watch", help="follow each pool's swap events and alert within seconds"
     )
@@ -1677,6 +1713,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_digest(
             cfg, force_governance=args.governance, if_due=args.if_due
         )
+    if args.command == "report":
+        return cmd_report(cfg, args.days, args.end)
     if args.command == "watch":
         return cmd_watch(cfg, seconds=args.seconds)
     if args.command == "backfill":
