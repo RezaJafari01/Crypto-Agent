@@ -41,9 +41,9 @@ minutes.
 
 Every workflow keeps `workflow_dispatch`, and none has a `schedule` trigger, so
 only the Worker starts them on a clock. The poll, digest and live check hold the
-Telegram and wallet secrets. The stream holds the wallet secrets and the
-optional RPC and websocket URL secrets, and it never sends a Telegram message
-itself.
+Telegram and wallet secrets. The stream holds the wallet secrets, the
+optional RPC and websocket URL secrets, and the optional `STREAM_HEARTBEAT_URL`,
+and it never sends a Telegram message itself.
 
 The Worker needs one required secret, `GITHUB_TOKEN`: a fine-grained personal
 access token for `RezaJafari01/Crypto-Agent` with "Actions: read and write", so
@@ -73,9 +73,10 @@ has only its own `WORKER_HEARTBEAT_URL_STREAM`; the Worker does not fall back to
 the shared `WORKER_HEARTBEAT_URL` for it, because a stream ping must not cover
 for a stopped alert poll.
 
-Keep these separate from the repository's `HEARTBEAT_URL` check for the poll and
-`DIGEST_HEARTBEAT_URL` check for the digest: the Worker pings after dispatch,
-while the jobs ping only after a run finishes.
+Keep these separate from the repository's `HEARTBEAT_URL` check for the poll,
+`DIGEST_HEARTBEAT_URL` check for the digest and `STREAM_HEARTBEAT_URL` check for
+the stream: the Worker pings after dispatch, while the jobs ping only after a
+run finishes.
 
 Add secrets in the Cloudflare dashboard under Workers & Pages →
 `crypto-monitor-cron` → Settings → Variables and Secrets, or from `cron-worker/`:
@@ -165,6 +166,18 @@ form `https://<net>.nodereal.io/v1/<key>`, its websocket twin
 published format, and no other provider's URL is rewritten. The program prints
 URLs only as scheme and host, so a key in a path never reaches a log or an
 error message.
+
+With the repository secret `STREAM_HEARTBEAT_URL` set to a healthchecks.io ping
+URL, the last step of `monitor-stream.yml` reports how the run ended: the plain
+URL when the watch step succeeded, the `/fail` URL when it failed or was
+cancelled. A run killed by the 350-minute job timeout sends no ping, so the
+check turns red after its period and grace. The step never prints the URL, and
+an empty secret skips the ping. Give this check its own healthchecks.io entry,
+not the poll's: a stream run lasts up to 5 hours 45 minutes and the next one
+starts right after it ends, so a 6 hour 30 minute period and a 1 hour grace
+fits one ping per run and still turns red about two hours after a stopped
+stream should have ended its next run. A failed or cancelled run pings `/fail`
+and goes red at once.
 
 The free endpoints in `config.yaml` are not dependable: dRPC refused a
 subscription with a rate-limit message after one live delivery, and publicnode
