@@ -126,6 +126,25 @@ def test_a_successful_run_pings_after_its_work(monkeypatch, capsys, cfg):
     assert "heartbeat   not sent" not in capsys.readouterr().out
 
 
+def test_a_poll_records_a_finished_run_row_for_the_report(monkeypatch, cfg):
+    from monitor.store import Store
+
+    monkeypatch.setattr(cli, "fetch_prices", lambda _cfg: ([], []))
+    monkeypatch.setattr(cli, "fetch_balances", lambda _cfg: {})
+    monkeypatch.setattr(cli, "fetch_positions", lambda _cfg: ([], []))
+    _quiet_gas(monkeypatch)
+
+    assert cli.cmd_once(cfg) == 0
+
+    with Store(cfg.db_path) as store:
+        rows = store.conn.execute("SELECT * FROM runs").fetchall()
+    assert len(rows) == 1
+    assert rows[0]["started_at"]
+    assert rows[0]["finished_at"] is not None
+    assert rows[0]["ok"] == 1
+    assert rows[0]["failed_sources"] == ""
+
+
 # ------------------------------------------- a run that could not read its data
 def _recording_pings(monkeypatch) -> list[str]:
     """Configure a heartbeat whose requests land in a list the test can read."""

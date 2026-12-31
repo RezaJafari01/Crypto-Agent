@@ -154,7 +154,10 @@ def test_the_digest_resends_a_failed_alert_and_marks_it_delivered(
         row = store.conn.execute(
             "SELECT * FROM alerts WHERE id=?", (alert_id,)
         ).fetchone()
+        stored = store.digests_between("2000-01-01T00:00:00Z", "2100-01-01T00:00:00Z")
     assert (row["delivered"], row["delivery"]) == (1, "ok")
+    # The exact text Telegram accepted is kept for the acceptance report.
+    assert [stored_row["body"] for stored_row in stored] == [sent[0]]
 
 
 def test_a_digest_retry_leaves_the_cooldown_alone_but_a_held_alert_does_not(

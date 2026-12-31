@@ -288,6 +288,9 @@ def _check_run_gap(cfg: Config, store: Store) -> None:
 
 def cmd_once(cfg: Config) -> int:
     with _open(cfg) as store:
+        # The row exists before the first read, so a run that dies halfway is
+        # still visible as a run that did not finish.
+        run_id = store.start_run()
         state_problem = _report_state_age(cfg, store)
         _check_run_gap(cfg, store)
         _ensure_portfolio_basis(store)
@@ -555,6 +558,9 @@ def cmd_once(cfg: Config) -> int:
         # without being able to send. It is reported, never raised: the heartbeat
         # service failing is not a reason for this run to look like it failed.
         gaps = list(dict.fromkeys(gaps))
+        # Keep this run's outcome, so the acceptance report can name a recorded
+        # cause for a gap: the poll ran and these sources failed.
+        store.finish_run(run_id, gaps)
         problem = heartbeat.ping(failed=bool(gaps) or no_delivery)
         if problem:
             print(f"heartbeat   not sent ({problem})")
@@ -1376,6 +1382,7 @@ def cmd_digest(
 
         # One message for all the held alerts it carries, so it spends one slot.
         store.record_send()
+        store.record_digest(body)
         store.record_snapshot("digest", "sent", 1, "COUNT", utc_now())
         # A retry is the same alert arriving late, so it must not restart the
         # rule's cooldown. Only the rows held for quiet hours or the cap are

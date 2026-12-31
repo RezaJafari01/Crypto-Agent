@@ -526,20 +526,22 @@ fails coverage, which is the point).
    is 140 of 168 hours for a 7-day window. Bookkeeping rows such as
    `last_run`, `scan_block` and band edges do not count as readings.
 2. Gap ledger: every unobserved stretch longer than one hour is listed with its
-   start, end and length. This criterion prints `ATTEST`, not `PASS`. The
-   database stores no cause for a gap, so each cause is an inference from poll
-   `last_run` markers only: "no poll ran" when no marker sits inside the gap, or
-   "poll ran N times but no source returned data" when one does. It cannot tell
-   host archived, endpoint dead, read throttled or process stopped by hand
-   apart, and it does not fail on an unidentified cause. The poll now appends
-   its `last_run` marker every run, so the inference works for gaps after that
-   change. Gaps before it show "no poll ran", because the old marker kept one
-   row.
-3. No invented continuity: this criterion prints `ATTEST`, not `PASS`. It is an
-   attestation only, not a machine check. Sent digest and handover texts are not
-   stored, so the report cannot verify them. It states plainly that this report
-   gives the observed hours itself and does not call a short window fully
-   covered.
+   start, end and length. Each poll now writes a row to the `runs` table when
+   it starts and finishes it with the sources that came back unavailable. A gap
+   with a run inside it lists those recorded failed sources; a gap after the
+   `runs` table started with no run row at all says the table records none.
+   Gaps from before the `runs` table keep the old inference from poll
+   `last_run` markers. This criterion prints `ATTEST`, not `PASS`: host
+   archived, scheduler stopped and process stopped by hand still look the same
+   from inside the database, and it does not guess between them or fail on an
+   unidentified cause.
+3. No invented continuity: this criterion prints `ATTEST`, not `PASS`. Each
+   digest Telegram accepts is stored in the `digests` table, so the report
+   checks the stored texts in the window for a claim the readings do not
+   support, such as calling the window fully covered. A digest that overclaims
+   fails this criterion. Digest texts from before this change and handover
+   texts were never stored, and the report says so. It also states the observed
+   hours itself.
 4. Rules accounted for: every rule in `rules.py` appears. A rule that fired
    shows its alert count, delivered count and failed count. A rule that stayed
    silent shows its condition and the closest the stored rows came to it, for

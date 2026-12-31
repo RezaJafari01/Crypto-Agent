@@ -86,10 +86,44 @@ def test_gap_ledger_prints_causes_as_an_attestation_not_a_check(cfg):
         seed_hourly(store, skip_hours={50, 51})
         report = build_report(cfg, store, days=7, end=END)
     assert "2. Gap ledger: ATTEST" in report.text
-    assert "ATTESTATION ONLY — not machine-checked: the database stores no cause" in report.text
-    assert "inferred from poll last_run markers, not recorded causes" in report.text
+    assert "ATTESTATION ONLY — not a pass/fail machine check" in report.text
+    assert "still infer their cause from poll last_run markers" in report.text
     assert "inferred cause: no poll ran inside the gap" in report.text
-    assert "a stretch with no cause fails" not in report.text
+    assert "the listed causes never guess" in report.text
+    assert report.passed, report.text
+
+
+def test_a_recorded_run_names_the_failed_sources_for_a_gap(cfg):
+    with Store(cfg.db_path) as store:
+        seed_hourly(store, skip_hours={50, 51})
+        gap_at = iso(START + timedelta(hours=50, minutes=30))
+        store.conn.execute(
+            "INSERT INTO runs (started_at, finished_at, ok, failed_sources)"
+            " VALUES (?, ?, 0, ?)",
+            (gap_at, iso(START + timedelta(hours=50, minutes=31)), "prices, lp"),
+        )
+        store.conn.commit()
+        report = build_report(cfg, store, days=7, end=END)
+    assert (
+        "recorded: poll ran 1 time(s) inside the gap; failed sources: lp, prices"
+        in report.text
+    )
+    assert "inferred cause" not in report.text
+    assert report.passed, report.text
+
+
+def test_no_run_after_the_runs_table_started_is_said_plainly(cfg):
+    with Store(cfg.db_path) as store:
+        seed_hourly(store, skip_hours={50, 51})
+        # An earlier recorded run outside the gap means the runs table is live.
+        store.conn.execute(
+            "INSERT INTO runs (started_at, finished_at, ok, failed_sources)"
+            " VALUES (?, ?, 1, '')",
+            (iso(START + timedelta(minutes=5)), iso(START + timedelta(minutes=6))),
+        )
+        store.conn.commit()
+        report = build_report(cfg, store, days=7, end=END)
+    assert "no poll ran inside the gap (the runs table records none" in report.text
     assert report.passed, report.text
 
 
@@ -165,11 +199,35 @@ def test_continuity_is_printed_as_an_attestation_not_a_check(cfg):
         seed_hourly(store)
         report = build_report(cfg, store, days=7, end=END)
     assert "3. No invented continuity: ATTEST" in report.text
-    assert "ATTESTATION ONLY — not machine-checked" in report.text
-    assert "sent digest and handover texts" in report.text
+    assert "no sent digest text is stored for the window" in report.text
+    assert "handover texts outside the database are not checked" in report.text
     assert "168 of 168 hours observed" in report.text
     assert "an ATTEST line is stated by this report, not machine-checked" in report.text
     assert report.passed, report.text
+
+
+def test_a_stored_digest_that_overclaims_fails_the_continuity_check(cfg):
+    with Store(cfg.db_path) as store:
+        seed_hourly(store, skip_hours={50, 51})
+        stamp = iso(END - timedelta(hours=2))
+        store.record_digest("All quiet today.")
+        store.conn.execute("UPDATE digests SET sent_at=? WHERE id=1", (stamp,))
+        store.conn.commit()
+        good = build_report(cfg, store, days=7, end=END)
+        store.record_digest("Crypto monitor digest — the week of data is fully covered.")
+        store.conn.execute(
+            "UPDATE digests SET sent_at=? WHERE id=2", (stamp,)
+        )
+        store.conn.commit()
+        bad = build_report(cfg, store, days=7, end=END)
+    assert (
+        "1 sent digest text(s) in the window are stored; none describes the window"
+        in good.text
+    )
+    assert "3. No invented continuity: ATTEST" in good.text
+    assert "3. No invented continuity: FAIL" in bad.text
+    assert "a stored digest makes a coverage claim the readings do not support" in bad.text
+    assert not bad.passed
 
 
 def test_a_digest_sent_marker_does_not_count_as_an_observed_hour(cfg):
