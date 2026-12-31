@@ -23,6 +23,9 @@ export const WORKFLOWS = {
   "17 * * * *": "monitor-alerts.yml",
   "7 * * * *": "monitor-digest.yml",
   "23 5 * * *": "monitor-live-check.yml",
+  // The swap fast lane. Each run lasts about 5h45m, so the next dispatch is
+  // queued by the workflow's own concurrency group and starts when it ends.
+  "5 */5 * * *": "monitor-stream.yml",
 };
 
 // A separate check per workflow is what makes a dead-man switch meaningful:
@@ -31,6 +34,7 @@ const HEARTBEAT_ENV = {
   "monitor-alerts.yml": "WORKER_HEARTBEAT_URL_ALERTS",
   "monitor-digest.yml": "WORKER_HEARTBEAT_URL_DIGEST",
   "monitor-live-check.yml": "WORKER_HEARTBEAT_URL_LIVE",
+  "monitor-stream.yml": "WORKER_HEARTBEAT_URL_STREAM",
 };
 
 const API = "https://api.github.com";
@@ -107,7 +111,19 @@ async function dispatch_with_retry(env, workflow) {
 
 function heartbeat_url(env, workflow) {
   const name = HEARTBEAT_ENV[workflow];
-  return ((name && env[name]) || env.WORKER_HEARTBEAT_URL || "").trim();
+  if (!name) {
+    return "";
+  }
+  const own = (env[name] || "").trim();
+  if (own) {
+    return own;
+  }
+  // The stream is dispatched every 5 hours, not hourly. Letting it fall back
+  // to the shared URL could keep the hourly poll's check green on its own.
+  if (workflow === "monitor-stream.yml") {
+    return "";
+  }
+  return (env.WORKER_HEARTBEAT_URL || "").trim();
 }
 
 async function ping_heartbeat(env, workflow, failed) {

@@ -237,3 +237,25 @@ def test_the_state_backup_restores_on_a_cache_miss_and_uploads_after_a_run():
         ), name
         for value in (restore, upload, wf["env"]):
             assert "secrets." not in str(value), f"{name} backup needs no shared secret"
+
+
+def test_the_stream_lane_wakes_the_poll_and_never_alerts_itself():
+    """The fast lane dispatches the poll; it has no Telegram secret to send."""
+    wf = workflow("monitor-stream.yml")
+    triggers = wf.get("on", wf.get(True, {}))
+    assert "workflow_dispatch" in triggers and "schedule" not in triggers
+    assert "pull_request" not in triggers
+    assert wf["permissions"]["actions"] == "write"
+    runs = commands("monitor-stream.yml")
+    assert any("monitor watch --trigger" in cmd for cmd in runs)
+    assert not any("monitor once" in cmd for cmd in runs)
+    passed = env_names("monitor-stream.yml")
+    for var in (
+        "MONITOR_WALLET_ADDRESS",
+        "MONITOR_LP_TOKEN_IDS",
+        "MONITOR_WALLET_EVENTS_RPC_URL",
+    ):
+        assert var in passed, f"monitor-stream.yml does not pass {var}"
+    assert "TELEGRAM_BOT_TOKEN" not in passed
+    assert "TELEGRAM_CHAT_ID" not in passed
+    assert workflow("monitor-stream.yml")["concurrency"]["group"] == "monitor-stream"

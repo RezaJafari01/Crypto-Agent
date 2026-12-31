@@ -13,6 +13,8 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from urllib.parse import urlsplit
 
+import requests
+
 from . import __version__, heartbeat, positionstate
 from .config import MONITOR_DIR, SECRET_KEY_RE, Config, ConfigError, load_config
 from .digest import (
@@ -30,7 +32,7 @@ from .fetch.lp import LPFetchError, Position, apply_prices, fetch_positions, sho
 from .fetch.gas import SOURCE as GAS_SOURCE, GasFetchError, fetch_gas_price, gas_read
 from .fetch.gas import settings as gas_settings
 from .fetch.lp_stream import SOURCE as STREAM_SOURCE
-from .fetch.lp_stream import StreamError, watch
+from .fetch.lp_stream import StreamError, trigger_watch, watch
 from .fetch.governance import mark_seen, new_proposals
 from .fetch.poolstats import SOURCE as POOL_SOURCE
 from .fetch.poolstats import PoolStats, PoolStatsError, fetch_pool_stats
@@ -1411,14 +1413,65 @@ def cmd_report(cfg: Config, days: int, end: str | None) -> int:
 
 
 # --------------------------------------------------------------- watch
-def cmd_watch(cfg: Config, seconds: float | None = None) -> int:
+GITHUB_API = "https://api.github.com"
+ALERT_WORKFLOW = "monitor-alerts.yml"
+
+
+def _dispatch_poll() -> str:
+    """Ask GitHub to run monitor-alerts.yml now. Returns "" or a short reason.
+
+    The token is the workflow's own GITHUB_TOKEN (the job grants actions: write),
+    is never printed, and the response body is not echoed. The poll stays the
+    only process that alerts, so the shared state database and its cooldowns
+    stay the single source of truth.
+    """
+    token = (os.environ.get("GITHUB_TOKEN") or "").strip()
+    repo = (os.environ.get("GITHUB_REPOSITORY") or "").strip()
+    ref = (os.environ.get("GITHUB_REF_NAME") or "main").strip() or "main"
+    if not token or "/" not in repo:
+        return "GITHUB_TOKEN or GITHUB_REPOSITORY is not set"
+    url = f"{GITHUB_API}/repos/{repo}/actions/workflows/{ALERT_WORKFLOW}/dispatches"
+    try:
+        resp = requests.post(
+            url,
+            json={"ref": ref},
+            timeout=15,
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Accept": "application/vnd.github+json",
+                "X-GitHub-Api-Version": "2022-11-28",
+                "User-Agent": "crypto-monitor (read-only)",
+            },
+        )
+    except Exception as exc:  # noqa: BLE001 - keep the token out of the message
+        return f"dispatch request failed: {type(exc).__name__}"
+    if resp.status_code != 204:
+        return f"GitHub answered HTTP {resp.status_code}"
+    return ""
+
+
+def cmd_watch(
+    cfg: Config, seconds: float | None = None, trigger: bool = False
+) -> int:
     """Follow the pools' Swap events and alert on them as they happen.
 
     This is the fast lane beside the poll, not a replacement for it: the poll
     is still what reads amounts, fees, prices and pool health. Anything this
     lane misses while its socket is down is caught by the next poll, and by the
     poll's own range rules if the position is still misbehaving.
+
+    With `trigger=True` the lane sends no alert of its own: it wakes the poll by
+    dispatching monitor-alerts.yml when a swap moves a position near or across
+    a band edge, so alerts, cooldowns and state stay in one place.
     """
+    if trigger:
+        try:
+            return trigger_watch(cfg, _dispatch_poll, seconds=seconds)
+        except StreamError as exc:
+            return _fail(str(exc))
+        except KeyboardInterrupt:
+            print("stream      stopped")
+            return 0
     with _open(cfg) as store:
         try:
             return watch(cfg, store, seconds=seconds)
@@ -1678,6 +1731,11 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="stop after this many seconds instead of running until killed",
     )
+    watch_parser.add_argument(
+        "--trigger",
+        action="store_true",
+        help="never alert here: dispatch the poll when a swap nears or crosses a band edge",
+    )
     sub.add_parser("test-alert", help="send one fake critical alert to the chat")
     sub.add_parser("check-keys", help="confirm the program is read-only")
     args = parser.parse_args(argv)
@@ -1716,7 +1774,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "report":
         return cmd_report(cfg, args.days, args.end)
     if args.command == "watch":
-        return cmd_watch(cfg, seconds=args.seconds)
+        return cmd_watch(cfg, seconds=args.seconds, trigger=args.trigger)
     if args.command == "backfill":
         return cmd_backfill(cfg, args.days)
     if args.command == "test-alert":

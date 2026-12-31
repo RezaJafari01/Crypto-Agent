@@ -31,15 +31,18 @@ program still never asks for a seed phrase or a private key.
 ## Schedule (Cloudflare Worker cron)
 
 GitHub's `schedule` trigger drops and delays runs on this repository, so the
-clock is a Cloudflare Worker in `cron-worker/`. It has two cron triggers (UTC):
+clock is a Cloudflare Worker in `cron-worker/`. It has four cron triggers (UTC):
 
 * `17 * * * *` dispatches `monitor-alerts.yml` (`monitor once`).
 * `7 * * * *` dispatches `monitor-digest.yml` (`monitor digest --if-due`).
 * `23 5 * * *` dispatches `monitor-live-check.yml` once a day.
+* `5 */5 * * *` dispatches `monitor-stream.yml`, the swap fast lane.
 
-All three workflows keep `workflow_dispatch`. None of them has a `schedule`
-trigger, so only the Worker starts them. All three still hold the Telegram and
-wallet secrets.
+Every workflow keeps `workflow_dispatch`, and none has a `schedule` trigger, so
+only the Worker starts them on a clock. The poll, digest and live check hold the
+Telegram and wallet secrets. The stream holds the wallet secrets and the
+optional RPC and websocket URL secrets, and it never sends a Telegram message
+itself.
 
 The Worker needs one required secret, `GITHUB_TOKEN`: a fine-grained personal
 access token for `RezaJafari01/Crypto-Agent` with "Actions: read and write", so
@@ -64,7 +67,10 @@ for each (one-hour period and 15-minute grace works for the two hourly jobs; one
 per day for the live check). The Worker pings the matching URL after each
 successful dispatch and its `/fail` URL after a failed one. `WORKER_HEARTBEAT_URL`
 is still accepted as a fallback, but one shared URL gets two pings an hour and
-can hide one cron trigger stopping behind the other one succeeding.
+can hide one cron trigger stopping behind the other one succeeding. The stream
+has only its own `WORKER_HEARTBEAT_URL_STREAM`; the Worker does not fall back to
+the shared `WORKER_HEARTBEAT_URL` for it, because a stream ping must not cover
+for a stopped alert poll.
 
 Keep these separate from the repository's `HEARTBEAT_URL` check for the poll and
 `DIGEST_HEARTBEAT_URL` check for the digest: the Worker pings after dispatch,
@@ -80,6 +86,7 @@ Add secrets in the Cloudflare dashboard under Workers & Pages →
     npx wrangler secret put WORKER_HEARTBEAT_URL_ALERTS
     npx wrangler secret put WORKER_HEARTBEAT_URL_DIGEST
     npx wrangler secret put WORKER_HEARTBEAT_URL_LIVE
+    npx wrangler secret put WORKER_HEARTBEAT_URL_STREAM
 
 ### Deploy order
 
@@ -99,11 +106,12 @@ trigger for `monitor-live-check.yml`.
 5. If the Worker is rolled back or its live-check trigger is removed, put the
    `schedule` block back.
 
-The Worker also owns the `/state` route that backs up the state database in
-Workers KV. The namespace `crypto-monitor-state` is already created in the
-account, and `wrangler.toml` holds its id as the `STATE` binding. Deploy the
-Worker before the restore and upload steps reach `main`, so the first call
-finds the route.
+The Worker also owns the stream's `5 */5 * * *` trigger and the `/state`
+route that backs up the state database in Workers KV. The namespace
+`crypto-monitor-state` is already created in the account, and `wrangler.toml`
+holds its id as the `STATE` binding. Deploy the Worker before the workflows
+that call the new route and the stream workflow reach `main`, so the first
+dispatch finds its workflow and the backup route exists.
 
 The live check is read-only and slow, and no poll or digest depends on it. Its
 workflow sends a Telegram message when the check fails. Worker tests run from
@@ -115,6 +123,49 @@ workflow-to-Telegram route by hand, dispatch `monitor-alerts.yml` with the
 `test_alert` input set to true: the poll runs, then `monitor test-alert` sends
 one `[TEST]` message. Scheduled dispatches from the Worker never set this
 input.
+
+## Fast lane for swaps
+
+The poll reads a tick once an hour; a pool emits a Swap event on every trade, so
+the price can move further inside one poll interval than the whole 5% warning
+window. `monitor watch` holds one websocket subscription to each pool's Swap
+event and runs the range checks on the tick each swap carries. It can run in
+two ways:
+
+* `bin/monitor watch` on an always-on machine sends its own alerts right away.
+* `monitor-stream.yml` in GitHub Actions runs
+  `monitor watch --trigger --for 20700` (5 hours 45 minutes, job timeout 350
+  minutes) and never sends an alert itself.
+
+The Worker's `5 */5 * * *` trigger starts the stream workflow. A concurrency
+group named `monitor-stream` keeps one run at a time: the next queued dispatch
+starts when the current run stops itself after 5 hours 45 minutes, inside
+GitHub's six-hour job limit. With `--trigger`, a swap that moves a position into
+a different in-range or edge-window state wakes the alert poll by dispatching
+`monitor-alerts.yml` through the GitHub REST API. That call uses the workflow's
+own `GITHUB_TOKEN` with `permissions: actions: write`. At most one wake-up goes
+out per 300 seconds, and a quiet socket is checked every 30 seconds. The stream
+writes no database and sends no alert, so the poll stays the only alert path:
+one crossing is not announced twice, and every cooldown lives in the same
+database. A dead socket costs alert delay, not coverage: the hourly poll still
+reads the position and its own range rules still speak.
+
+`--trigger` reads `GITHUB_TOKEN`, `GITHUB_REPOSITORY` and `GITHUB_REF_NAME` from
+the environment; the workflow supplies all three. Websocket URLs come from
+`lp_stream.urls` in `config.yaml`. If `MONITOR_LP_STREAM_URLS` is set (a
+comma-separated secret), those URLs go in front of the config list. If it is
+unset and `MONITOR_WALLET_EVENTS_RPC_URL` is a NodeReal https endpoint of the
+form `https://<net>.nodereal.io/v1/<key>`, its websocket twin
+`wss://<net>.nodereal.io/ws/v1/<key>` is tried first; that pair is NodeReal's
+published format, and no other provider's URL is rewritten. The program prints
+URLs only as scheme and host, so a key in a path never reaches a log or an
+error message.
+
+The free endpoints in `config.yaml` are not dependable: dRPC refused a
+subscription with a rate-limit message after one live delivery, and publicnode
+accepted a subscription and never sent a frame. Whether the free NodeReal plan
+serves websockets here is not yet tested with the real key. A paid or keyed
+websocket URL in `MONITOR_LP_STREAM_URLS` avoids both.
 
 ## Alerts
 
@@ -499,8 +550,8 @@ Reads stored before this change have no band edges, and the report says that
 instead of guessing.
 
 Run the report where the database is: on the machine that holds it, or after
-copying the newest database from the Actions cache. It is not a scheduled job
-and sends no Telegram message.
+copying the newest database from the Actions cache or the KV backup. It is not
+a scheduled job and sends no Telegram message.
 
 ## Tests
 
