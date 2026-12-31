@@ -256,3 +256,143 @@ test("every cron trigger is mapped to an existing workflow", async () => {
     await access(new URL(`../.github/workflows/${workflow}`, import.meta.url));
   }
 });
+
+// ----------------------------------------------------------- state backup
+import { generateKeyPairSync, sign as signBytes } from "node:crypto";
+import { state_response, verify_state_token } from "./src/index.js";
+
+function b64url(value) {
+  return Buffer.from(value).toString("base64")
+    .replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function makeJwt(overrides = {}, { kid = "test-kid", alg = "RS256" } = {}) {
+  const { publicKey, privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const jwk = { ...publicKey.export({ format: "jwk" }), kid, use: "sig", alg: "RS256" };
+  const now = Math.floor(Date.now() / 1000);
+  const payload = {
+    iss: "https://token.actions.githubusercontent.com",
+    aud: "crypto-monitor-state",
+    repository: "RezaJafari01/Crypto-Agent",
+    ref: "refs/heads/main",
+    exp: now + 600,
+    nbf: now - 10,
+    ...overrides,
+  };
+  const header = b64url(JSON.stringify({ alg, kid, typ: "JWT" }));
+  const body = b64url(JSON.stringify(payload));
+  const signature = alg === "none"
+    ? ""
+    : b64url(signBytes("RSA-SHA256", Buffer.from(`${header}.${body}`), privateKey));
+  return { token: `${header}.${body}.${signature}`, jwks: { keys: [jwk] }, now };
+}
+
+const jwksFetch = (jwks) => async () => new Response(JSON.stringify(jwks), { status: 200 });
+
+function fakeKv() {
+  const store = new Map();
+  return {
+    store,
+    async get(key) { return store.has(key) ? store.get(key) : null; },
+    async put(key, value) { store.set(key, value); },
+  };
+}
+
+test("a valid GitHub OIDC token is accepted for this repo and branch", async () => {
+  const { token, jwks, now } = makeJwt();
+  assert.equal(
+    await verify_state_token(`Bearer ${token}`, env, jwksFetch(jwks), now),
+    true,
+  );
+});
+
+test("state tokens with the wrong audience, repo, ref, time or signature are refused", async () => {
+  for (const overrides of [
+    { aud: "something-else" },
+    { repository: "attacker/Crypto-Agent" },
+    { ref: "refs/heads/feature" },
+    { exp: Math.floor(Date.now() / 1000) - 1 },
+    { exp: undefined },
+    { nbf: Math.floor(Date.now() / 1000) + 3600 },
+    { iss: "https://evil.example" },
+  ]) {
+    const { token, jwks, now } = makeJwt(overrides);
+    assert.equal(
+      await verify_state_token(`Bearer ${token}`, env, jwksFetch(jwks), now),
+      false,
+      JSON.stringify(overrides),
+    );
+  }
+  for (const alg of ["none", "HS256"]) {
+    const { token, jwks, now } = makeJwt({}, { alg });
+    assert.equal(
+      await verify_state_token(`Bearer ${token}`, env, jwksFetch(jwks), now),
+      false,
+      `alg ${alg}`,
+    );
+  }
+  const { token, jwks, now } = makeJwt();
+  const otherJwks = {
+    keys: jwks.keys.map((key) => ({ ...key, kid: "other-kid" })),
+  };
+  assert.equal(
+    await verify_state_token(`Bearer ${token}`, env, jwksFetch(otherJwks), now),
+    false,
+  );
+  assert.equal(
+    await verify_state_token(`Bearer ${token.slice(0, -2)}xx`, env, jwksFetch(jwks), now),
+    false,
+  );
+  assert.equal(await verify_state_token("", env, jwksFetch(jwks), now), false);
+  assert.equal(await verify_state_token("Bearer abc", env, jwksFetch(jwks), now), false);
+});
+
+test("the state route stores and returns the database only for a valid token", async () => {
+  const { token, jwks } = makeJwt();
+  const fetchJwks = jwksFetch(jwks);
+  const kv = fakeKv();
+  const stateEnv = { ...env, STATE: kv };
+  const url = "https://crypto-monitor-cron.rj-jafaryreza.workers.dev/state";
+  const auth = { Authorization: `Bearer ${token}` };
+
+  // Unauthenticated read: 401 and nothing from KV.
+  const anon = await state_response(new Request(url), stateEnv, fetchJwks);
+  assert.equal(anon.status, 401);
+  assert.equal(kv.store.size, 0);
+
+  // Nothing stored yet: 404.
+  const missing = await state_response(new Request(url, { headers: auth }), stateEnv, fetchJwks);
+  assert.equal(missing.status, 404);
+
+  // Upload then download byte for byte.
+  const bytes = new Uint8Array([0, 1, 2, 250, 255]);
+  const put = await state_response(
+    new Request(url, { method: "PUT", headers: auth, body: bytes }),
+    stateEnv,
+    fetchJwks,
+  );
+  assert.equal(put.status, 204);
+  const got = await state_response(new Request(url, { headers: auth }), stateEnv, fetchJwks);
+  assert.equal(got.status, 200);
+  assert.deepEqual(new Uint8Array(await got.arrayBuffer()), bytes);
+
+  // Empty and other methods are refused; a missing binding is 503.
+  const empty = await state_response(
+    new Request(url, { method: "PUT", headers: auth }),
+    stateEnv,
+    fetchJwks,
+  );
+  assert.equal(empty.status, 400);
+  const del = await state_response(
+    new Request(url, { method: "DELETE", headers: auth }),
+    stateEnv,
+    fetchJwks,
+  );
+  assert.equal(del.status, 405);
+  const noKv = await state_response(
+    new Request(url, { headers: auth }),
+    { ...env },
+    fetchJwks,
+  );
+  assert.equal(noKv.status, 503);
+});

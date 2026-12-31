@@ -27,6 +27,11 @@ on:
 
 permissions:
   contents: read
+  id-token: write   # short-lived token for the Cloudflare state backup
+
+env:
+  STATE_BACKUP_URL: https://crypto-monitor-cron.rj-jafaryreza.workers.dev/state
+  STATE_AUDIENCE: crypto-monitor-state
 
 # Overlapping polls would read the same state twice and could send twice. The
 # digest job shares this group name, because it writes the same database and a
@@ -67,6 +72,17 @@ jobs:
           restore-keys: |
             monitor-db-
 
+      # The Actions cache is the only copy of the rule history. When it misses,
+      # fetch the last backup the Worker keeps in KV; auth is a short-lived
+      # GitHub OIDC token, so no shared secret lives in this repository. A
+      # failed restore leaves no database, which the monitor reports as a gap.
+      # A restore failure also marks the run so the upload step below skips it.
+      - name: Restore the state database from the backup
+        id: restore_state
+        if: hashFiles('monitor/data/monitor.db') == ''
+        working-directory: .
+        run: python3 .github/scripts/state_backup.py restore monitor/data/monitor.db
+
       - name: Install dependencies
         run: pip install -r requirements.txt
 
@@ -106,6 +122,7 @@ jobs:
       # writes no state (for example, a poll that stops before its first write)
       # removes the file here, so the save step below is skipped.
       - name: Drop an empty state database
+        id: validate_state
         if: always() && hashFiles('monitor/data/monitor.db') != ''
         run: |
           PYTHONPATH=src python - <<'PY'
@@ -127,13 +144,32 @@ jobs:
       # `if: always()` so the state from a run that alerted and then failed a
       # read is still kept. The guard keeps the step quiet on the very first run,
       # when no database exists yet to save, and after the drop step above
-      # removes an empty database.
+      # removes an empty database. A restore failure also skips the save, so the
+      # next run retries the backup instead of caching a fresh database.
       - name: Save the state database
-        if: always() && hashFiles('monitor/data/monitor.db') != ''
+        if: always() && steps.validate_state.outcome == 'success' && steps.restore_state.outputs.failed != 'true' && hashFiles('monitor/data/monitor.db') != ''
         uses: actions/cache/save@v4
         with:
           path: monitor/data/monitor.db
           key: monitor-db-${{ github.run_id }}-${{ github.run_attempt }}
+
+      # Best-effort off-cache copy. The script validates the database first,
+      # and a restore failure in this run skips the upload, so a fresh or corrupt
+      # database cannot replace the last good backup. Warnings do not fail the
+      # job: the Actions cache still holds the state, and the heartbeat reports
+      # the run itself.
+      - name: Back up the state database
+        if: always() && steps.validate_state.outcome == 'success' && steps.restore_state.outputs.failed != 'true' && hashFiles('monitor/data/monitor.db') != ''
+        working-directory: .
+        run: python3 .github/scripts/state_backup.py upload monitor/data/monitor.db
+
+      # Keep the poll running on a fresh database, but surface the failed restore
+      # as a red run and through the failure message below.
+      - name: Fail the run after a failed state restore
+        if: steps.restore_state.outputs.failed == 'true'
+        run: |
+          echo "::error::state restore failed; cache save and backup upload were skipped"
+          exit 1
 
       # A crash before the monitor's own heartbeat fires leaves the run red
       # without a message. This sends one, like the digest and live-check jobs.
