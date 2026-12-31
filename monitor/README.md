@@ -12,6 +12,7 @@ All commands below run from this directory.
     bin/monitor once        # one poll: fetch, evaluate, alert, store a snapshot
     bin/monitor status      # last success per source, current values, rules armed
     bin/monitor digest      # today's summary, held alerts and the weekly sections
+    bin/monitor report      # score the 7-day dry-run criteria from the state database
     bin/schedule start      # the 15-minute runner (start|stop|restart|status|rotate)
 
 `bin/schedule start` builds `.venv` from `requirements.txt` when it is missing or
@@ -447,6 +448,59 @@ TERM goes unreported — nothing can ping from there — and that case falls bac
 what the check was built for: no ping at all, red once period plus grace is up.
 Whatever the run had written before the kill stays in the log; nothing is
 resumed, the next run reads everything again.
+
+## Acceptance report (7-day dry run)
+
+    bin/monitor report                          # the 7 days ending now
+    bin/monitor report --days 7 --end 2026-12-20
+
+Spec section 5.10 asks for a 7-day dry run with five things shown. This command
+scores all five from the stored database and prints the evidence for each. It
+reads only `monitor/data/monitor.db`; it sends nothing and fetches nothing. It
+exits 0 when every criterion passes and 1 when one misses (a short history
+fails coverage, which is the point).
+
+1. Observed coverage: an hour counts when a fetched reading lands in it and
+   sits no more than one poll interval plus 10 minutes after the previous
+   reading. The 10 minutes lets normal GitHub scheduler jitter pass. The floor
+   is 140 of 168 hours for a 7-day window. Bookkeeping rows such as
+   `last_run`, `scan_block` and band edges do not count as readings.
+2. Gap ledger: every unobserved stretch longer than one hour is listed with its
+   start, end and length. This criterion prints `ATTEST`, not `PASS`. The
+   database stores no cause for a gap, so each cause is an inference from poll
+   `last_run` markers only: "no poll ran" when no marker sits inside the gap, or
+   "poll ran N times but no source returned data" when one does. It cannot tell
+   host archived, endpoint dead, read throttled or process stopped by hand
+   apart, and it does not fail on an unidentified cause. The poll now appends
+   its `last_run` marker every run, so the inference works for gaps after that
+   change. Gaps before it show "no poll ran", because the old marker kept one
+   row.
+3. No invented continuity: this criterion prints `ATTEST`, not `PASS`. It is an
+   attestation only, not a machine check. Sent digest and handover texts are not
+   stored, so the report cannot verify them. It states plainly that this report
+   gives the observed hours itself and does not call a short window fully
+   covered.
+4. Rules accounted for: every rule in `rules.py` appears. A rule that fired
+   shows its alert count, delivered count and failed count. A rule that stayed
+   silent shows its condition and the closest the stored rows came to it, for
+   example the largest depeg deviation, the largest 24h portfolio move, the
+   current balance failure count or the closest distance to an LP band edge.
+   Some evidence cannot be rebuilt from stored rows, and the report says so:
+   paired pool tick and spot quotes, per-run source health, and weekly venue
+   comparisons. The criterion fails when a rule fired and no alert for it was
+   delivered in the window.
+5. Read-only proof: the source tree and `requirements.txt` are scanned for
+   signing and key libraries, and both lists are printed. The report states
+   that this check does not inspect stored rows or log files.
+
+The monitor now stores each position's band edges (`tick_lower`, `tick_upper`)
+on every read, so future reports can give the closest distance to an edge.
+Reads stored before this change have no band edges, and the report says that
+instead of guessing.
+
+Run the report where the database is: on the machine that holds it, or after
+copying the newest database from the Actions cache. It is not a scheduled job
+and sends no Telegram message.
 
 ## Tests
 

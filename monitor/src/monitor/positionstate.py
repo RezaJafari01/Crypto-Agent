@@ -56,3 +56,7 @@ def record(store: Store, cfg: Config, pos: Position, observed_at: str) -> None:
         row_source, "in_range", 1 if pos.in_range else 0, "BOOL", observed_at
     )
     store.record_snapshot(row_source, "edge_zone", zone(cfg, pos), "ZONE", observed_at)
+    # The band edges ride along so the dry-run report can say how close a
+    # position came to an edge, not only whether it crossed one.
+    store.record_snapshot(row_source, "tick_lower", pos.tick_lower, "TICK", observed_at)
+    store.record_snapshot(row_source, "tick_upper", pos.tick_upper, "TICK", observed_at)
