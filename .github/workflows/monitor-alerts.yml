@@ -2,8 +2,8 @@ name: monitor alerts
 
 # The alert poll, started by the Cloudflare Worker in cron-worker/ instead of
 # GitHub's scheduler. GitHub's schedule drops and delays runs on this repo, so
-# the Worker's `17 * * * *` (UTC) trigger calls workflow_dispatch here. A
-# manual run through workflow_dispatch works too.
+# the Worker's `17,47 * * * *` (UTC) trigger calls workflow_dispatch here every
+# 30 minutes. A manual run through workflow_dispatch works too.
 #
 # This runs `monitor once`, the same command monitor/deploy/crontab runs every
 # 15 minutes: fetch, evaluate the rules, send what fired, store the snapshot.
@@ -190,11 +190,14 @@ jobs:
               >/dev/null || true
           fi
 
-# Changing the cadence: 96 runs a day at roughly a minute each is about 3,000
-# minutes a month, more than the 2,000 a private repository gets on the free
-# plan. `17 * * * *` (hourly) costs about a quarter of that. The soak time for
-# the rules shortens with the interval: lp_apr_hold_reads: 4 is written as about
-# an hour of 15-minute reads, so hourly reads make it four hours.
+# Changing the cadence: 48 runs a day at roughly a minute each is about 1,400
+# minutes a month, which fits the 2,000 a private repository gets on the free
+# plan; this repository is public, so runner minutes are not billed. The soak
+# time for the rules shortens with the interval: lp_apr_hold_reads: 2 at
+# 30-minute reads is about an hour, and at hourly reads it would be two. A
+# faster poll needs a check on the state backup size first: monitor/store.py
+# keeps every row for 7 days and then rolls old rows up to stay under the
+# Worker's 10 MB limit.
 #
 # The cron lives in cron-worker/wrangler.toml and cron-worker/src/index.js.
 # Update both, and keep schedule.poll_minutes in monitor/config.yaml in step.

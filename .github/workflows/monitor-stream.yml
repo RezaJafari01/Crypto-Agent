@@ -9,7 +9,7 @@ name: monitor stream
 #
 # Started by the Cloudflare Worker in cron-worker/ every 5 hours. A run lasts
 # about 5h45m (inside the 6-hour job limit); the next queued dispatch starts as
-# soon as it ends. A dead socket costs latency, not coverage: the hourly poll
+# soon as it ends. A dead socket costs latency, not coverage: the 30-minute poll
 # still reads everything, and its own range rules still speak.
 #
 # Read-only: eth_subscribe asks a node to push logs. Nothing here signs,

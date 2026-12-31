@@ -20,7 +20,10 @@
 // the dispatch call ran, not that the poll workflow finished.
 
 export const WORKFLOWS = {
-  "17 * * * *": "monitor-alerts.yml",
+  // The alert poll, every 30 minutes. Twice the runs halve the worst wait for
+  // a critical alert; the state roll-up in monitor/store.py keeps the backup
+  // under its 10 MB limit at this cadence.
+  "17,47 * * * *": "monitor-alerts.yml",
   "7 * * * *": "monitor-digest.yml",
   "23 5 * * *": "monitor-live-check.yml",
   // The swap fast lane. Each run lasts about 5h45m, so the next dispatch is
@@ -118,8 +121,8 @@ function heartbeat_url(env, workflow) {
   if (own) {
     return own;
   }
-  // The stream is dispatched every 5 hours, not hourly. Letting it fall back
-  // to the shared URL could keep the hourly poll's check green on its own.
+  // The stream is dispatched every 5 hours, not every 30 minutes. Letting it
+  // fall back to the shared URL could keep the poll's check green on its own.
   if (workflow === "monitor-stream.yml") {
     return "";
   }

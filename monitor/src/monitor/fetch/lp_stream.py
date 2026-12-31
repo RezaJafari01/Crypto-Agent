@@ -434,9 +434,9 @@ def trigger_watch(
 
     This lane never sends an alert and keeps no state of its own. The poll owns
     the alert log, cooldowns and the shared database, so firing it keeps every
-    message identical to the hourly one and avoids a second copy of a crossing
+    message identical to the poll's own and avoids a second copy of a crossing
     sent by two alert paths. A dead socket costs latency, not coverage: the
-    hourly poll still reads everything.
+    30-minute poll still reads everything.
     """
     settings = cfg.lp_stream
     if not settings.enabled:

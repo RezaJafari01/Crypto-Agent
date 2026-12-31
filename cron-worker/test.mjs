@@ -43,7 +43,7 @@ const alertsDispatch =
 
 test("the alerts cron dispatches monitor-alerts.yml on main", async () => {
   const calls = fakeFetch();
-  await worker.scheduled({ cron: "17 * * * *" }, env);
+  await worker.scheduled({ cron: "17,47 * * * *" }, env);
 
   const dispatches = calls.filter(isDispatch);
   assert.equal(dispatches.length, 1);
@@ -73,7 +73,7 @@ test("an unknown cron trigger makes no request", async () => {
 test("a missing token fails before any request", async () => {
   const calls = fakeFetch();
   await assert.rejects(
-    worker.scheduled({ cron: "17 * * * *" }, {}),
+    worker.scheduled({ cron: "17,47 * * * *" }, {}),
     /GITHUB_TOKEN secret is not set/,
   );
   assert.equal(calls.length, 0);
@@ -83,7 +83,7 @@ test("a refused dispatch reports the status without the token", async () => {
   fakeFetch({ dispatchStatus: 403, dispatchBody: '{"message":"Resource not accessible by personal access token"}' });
   let error;
   try {
-    await worker.scheduled({ cron: "17 * * * *" }, env);
+    await worker.scheduled({ cron: "17,47 * * * *" }, env);
   } catch (caught) {
     error = caught;
   }
@@ -104,7 +104,7 @@ test("a refused dispatch sends one Telegram failure message", async () => {
   };
 
   await assert.rejects(
-    worker.scheduled({ cron: "17 * * * *" }, alertEnv),
+    worker.scheduled({ cron: "17,47 * * * *" }, alertEnv),
     /HTTP 401/,
   );
 
@@ -154,7 +154,7 @@ test("a Telegram failure does not hide the dispatch error", async () => {
   };
 
   await assert.rejects(
-    worker.scheduled({ cron: "17 * * * *" }, alertEnv),
+    worker.scheduled({ cron: "17,47 * * * *" }, alertEnv),
     /dispatch monitor-alerts\.yml failed: HTTP 403/,
   );
 });
@@ -163,7 +163,7 @@ test("a successful dispatch pings WORKER_HEARTBEAT_URL when it is set", async ()
   const calls = fakeFetch();
   const hbEnv = { ...env, WORKER_HEARTBEAT_URL: "https://hc-ping.com/abc/" };
 
-  await worker.scheduled({ cron: "17 * * * *" }, hbEnv);
+  await worker.scheduled({ cron: "17,47 * * * *" }, hbEnv);
 
   const pings = calls.filter((call) => call.url.startsWith("https://hc-ping.com/"));
   assert.equal(pings.length, 1);
@@ -180,7 +180,7 @@ test("each workflow uses its own heartbeat URL when one is set", async () => {
     WORKER_HEARTBEAT_URL_DIGEST: "https://hc-ping.com/digest",
   };
 
-  await worker.scheduled({ cron: "17 * * * *" }, hbEnv);
+  await worker.scheduled({ cron: "17,47 * * * *" }, hbEnv);
   await worker.scheduled({ cron: "7 * * * *" }, hbEnv);
 
   assert.deepEqual(
@@ -197,7 +197,7 @@ test("a transient dispatch failure is retried once and succeeds", async () => {
     ],
   });
 
-  await worker.scheduled({ cron: "17 * * * *" }, env);
+  await worker.scheduled({ cron: "17,47 * * * *" }, env);
 
   assert.equal(calls.filter(isDispatch).length, 2);
   assert.equal(calls.filter(isTelegram).length, 0);
@@ -211,7 +211,7 @@ test("a network failure is retried once and is not reported as a dispatch error"
     ],
   });
 
-  await worker.scheduled({ cron: "17 * * * *" }, env);
+  await worker.scheduled({ cron: "17,47 * * * *" }, env);
 
   assert.equal(calls.filter(isDispatch).length, 2);
   assert.equal(calls.filter(isTelegram).length, 0);
@@ -221,7 +221,7 @@ test("a 5xx that persists pings the heartbeat /fail URL after the retry", async 
   const calls = fakeFetch({ dispatchStatus: 500, dispatchBody: "github down" });
   const hbEnv = { ...env, WORKER_HEARTBEAT_URL: "https://hc-ping.com/abc" };
 
-  await assert.rejects(worker.scheduled({ cron: "17 * * * *" }, hbEnv), /HTTP 500/);
+  await assert.rejects(worker.scheduled({ cron: "17,47 * * * *" }, hbEnv), /HTTP 500/);
 
   assert.equal(calls.filter(isDispatch).length, 2);
   const pings = calls.filter((call) => call.url.startsWith("https://hc-ping.com/"));
@@ -232,7 +232,7 @@ test("a 5xx that persists pings the heartbeat /fail URL after the retry", async 
 test("a 403 is not retried", async () => {
   const calls = fakeFetch({ dispatchStatus: 403, dispatchBody: "no access" });
 
-  await assert.rejects(worker.scheduled({ cron: "17 * * * *" }, env), /HTTP 403/);
+  await assert.rejects(worker.scheduled({ cron: "17,47 * * * *" }, env), /HTTP 403/);
 
   assert.equal(calls.filter(isDispatch).length, 1);
 });
@@ -240,7 +240,7 @@ test("a 403 is not retried", async () => {
 test("a 429 rate limit is not retried after a fixed second", async () => {
   const calls = fakeFetch({ dispatchStatus: 429, dispatchBody: "rate limited" });
 
-  await assert.rejects(worker.scheduled({ cron: "17 * * * *" }, env), /HTTP 429/);
+  await assert.rejects(worker.scheduled({ cron: "17,47 * * * *" }, env), /HTTP 429/);
 
   assert.equal(calls.filter(isDispatch).length, 1);
 });

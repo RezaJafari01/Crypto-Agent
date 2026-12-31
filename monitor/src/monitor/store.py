@@ -89,13 +89,17 @@ CREATE INDEX IF NOT EXISTS idx_sends_at ON sends (at);
 # one to watch whether it ran.
 MIGRATION_STEPS = ("_migrate_pool_less_positions",)
 
-# How much snapshot history the database keeps. Full hourly rows stay for
-# HOURLY_DAYS days; older rows are rolled up to the last row of each day per
-# source and key for DAILY_DAYS days, then dropped. The rules read at most 30
-# days of history (yield averages, T-bill streak, 7-day medians) and the
-# 7-day report reads hourly rows, so no rule needs hourly detail older than
-# this. Without a cap the table grows about 1,500 rows (0.3 MB) a day, and
-# the Worker's 10 MB backup limit would refuse the upload within weeks.
+# How much snapshot history the database keeps. Every poll row stays for
+# FULL_DAYS days; rows between FULL_DAYS and HOURLY_DAYS old keep the last row
+# of each hour per source and key; rows between HOURLY_DAYS and DAILY_DAYS old
+# keep the last row of each day; older rows are dropped. The 7-day report reads
+# the full rows, and the rules read at most 30 days of history (yield averages,
+# T-bill streak, 7-day medians). A poll every 30 minutes writes about 1,500
+# rows (0.3 MB) a day, so a week of full rows plus hourly and daily roll-ups
+# stays near 7 MB, under the Worker's 10 MB backup limit. Runs and accepted
+# digest texts older than DAILY_DAYS are dropped too, because a 30-minute poll
+# adds 48 run rows a day.
+FULL_DAYS = 7
 HOURLY_DAYS = 14
 DAILY_DAYS = 180
 
@@ -470,19 +474,34 @@ class Store:
 
     # -- retention --------------------------------------------------------
     def prune_snapshots(self, now: datetime | None = None) -> int:
-        """Roll old snapshots up to one row a day, then drop them.
+        """Keep full rows for a week, then hourly, then daily, then drop.
 
-        Recent rows keep their hourly resolution. Rows between HOURLY_DAYS
-        and DAILY_DAYS old keep one row per source, key and day: the last one
-        written that day, which stands for the day's closing value. Older rows
-        go. Returns the number of rows removed. The file is compacted with
-        VACUUM when anything was removed, so the backup shrinks with the
-        table instead of keeping free pages.
+        Rows newer than FULL_DAYS keep every poll. Rows between FULL_DAYS and
+        HOURLY_DAYS old keep the last row of each hour per source and key;
+        rows between HOURLY_DAYS and DAILY_DAYS old keep the last row of each
+        day. Each kept row stands for the value at the end of its hour or day.
+        Snapshot rows older than DAILY_DAYS go, and so do run rows and digest
+        texts older than that. Returns the number of rows removed. The file is
+        compacted with VACUUM when anything was removed, so the backup shrinks
+        with the table instead of keeping free pages.
         """
         now = now or datetime.now(timezone.utc)
+        full = iso(now - timedelta(days=FULL_DAYS))
         hourly = iso(now - timedelta(days=HOURLY_DAYS))
         daily = iso(now - timedelta(days=DAILY_DAYS))
-        rolled = (
+        per_hour = (
+            self.conn.execute(
+                "DELETE FROM snapshots WHERE time < ? AND time >= ?"
+                " AND id NOT IN ("
+                "   SELECT MAX(id) FROM snapshots"
+                "   WHERE time < ? AND time >= ?"
+                "   GROUP BY source, key, substr(time, 1, 13)"
+                " )",
+                (full, hourly, full, hourly),
+            ).rowcount
+            or 0
+        )
+        per_day = (
             self.conn.execute(
                 "DELETE FROM snapshots WHERE time < ? AND time >= ?"
                 " AND id NOT IN ("
@@ -500,10 +519,23 @@ class Store:
             ).rowcount
             or 0
         )
+        old_runs = (
+            self.conn.execute(
+                "DELETE FROM runs WHERE started_at < ?", (daily,)
+            ).rowcount
+            or 0
+        )
+        old_digests = (
+            self.conn.execute(
+                "DELETE FROM digests WHERE sent_at < ?", (daily,)
+            ).rowcount
+            or 0
+        )
         self.conn.commit()
-        if rolled or dropped:
+        removed = per_hour + per_day + dropped + old_runs + old_digests
+        if removed:
             self.conn.execute("VACUUM")
-        return rolled + dropped
+        return removed
 
     def close(self) -> None:
         self.conn.close()

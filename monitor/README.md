@@ -33,7 +33,8 @@ program still never asks for a seed phrase or a private key.
 GitHub's `schedule` trigger drops and delays runs on this repository, so the
 clock is a Cloudflare Worker in `cron-worker/`. It has four cron triggers (UTC):
 
-* `17 * * * *` dispatches `monitor-alerts.yml` (`monitor once`).
+* `17,47 * * * *` dispatches `monitor-alerts.yml` (`monitor once`), every 30
+minutes.
 * `7 * * * *` dispatches `monitor-digest.yml` (`monitor digest --if-due`).
 * `23 5 * * *` dispatches `monitor-live-check.yml` once a day.
 * `5 */5 * * *` dispatches `monitor-stream.yml`, the swap fast lane.
@@ -63,8 +64,8 @@ and the error.
 For a Worker or Cloudflare outage, add one external check per workflow:
 `WORKER_HEARTBEAT_URL_ALERTS`, `WORKER_HEARTBEAT_URL_DIGEST`, and
 `WORKER_HEARTBEAT_URL_LIVE`. Use the ping URL of a separate healthchecks.io check
-for each (one-hour period and 15-minute grace works for the two hourly jobs; one
-per day for the live check). The Worker pings the matching URL after each
+for each (a one-hour period and 15-minute grace works for the poll and the
+digest; one per day for the live check). The Worker pings the matching URL after each
 successful dispatch and its `/fail` URL after a failed one. `WORKER_HEARTBEAT_URL`
 is still accepted as a fallback, but one shared URL gets two pings an hour and
 can hide one cron trigger stopping behind the other one succeeding. The stream
@@ -130,7 +131,7 @@ input.
 
 ## Fast lane for swaps
 
-The poll reads a tick once an hour; a pool emits a Swap event on every trade, so
+The poll reads a tick every 30 minutes; a pool emits a Swap event on every trade, so
 the price can move further inside one poll interval than the whole 5% warning
 window. `monitor watch` holds one websocket subscription to each pool's Swap
 event and runs the range checks on the tick each swap carries. It can run in
@@ -151,8 +152,8 @@ own `GITHUB_TOKEN` with `permissions: actions: write`. At most one wake-up goes
 out per 300 seconds, and a quiet socket is checked every 30 seconds. The stream
 writes no database and sends no alert, so the poll stays the only alert path:
 one crossing is not announced twice, and every cooldown lives in the same
-database. A dead socket costs alert delay, not coverage: the hourly poll still
-reads the position and its own range rules still speak.
+database. A dead socket costs alert delay, not coverage: the 30-minute poll
+still reads the position and its own range rules still speak.
 
 `--trigger` reads `GITHUB_TOKEN`, `GITHUB_REPOSITORY` and `GITHUB_REF_NAME` from
 the environment; the workflow supplies all three. Websocket URLs come from
@@ -216,14 +217,18 @@ heartbeat reports the run. An upload above 10 MB is refused and fails the run
 on purpose: that size will not clear by itself, and a backup that stopped
 working must not stay silent.
 
-To keep the database small, every poll rolls up old snapshots: hourly rows stay
-for 14 days, older rows keep one row per source, key and day for up to 180 days,
-and rows older than that are dropped. The file is compacted after a roll-up.
-The 7-day report fits inside the hourly window, and the older daily rows
-still cover the 30-day yield averages and the 14-day T-bill streak. A report
-over more than 14 days sees only daily rows and will score its coverage as low. A database with no
-rows is dropped before the upload step, and the backup script also rejects a
-file that is not a valid database. The cache stays primary; the KV copy only
+To keep the database small enough for the 10 MB backup limit at one poll every
+30 minutes, every poll rolls up old snapshots: every row stays for 7 days, rows
+older than that keep one row per source, key and hour until 14 days, then one
+row a day until 180 days, and rows older than that are dropped. Run rows and
+sent digest texts older than 180 days are dropped too. The file is compacted
+after a roll-up. The 7-day report reads the full rows. Rows older than 14 days
+sit more than one poll interval plus the 10-minute grace apart, so a report
+over more than 14 days scores its coverage as low. The daily rows still cover
+the 30-day yield averages and the 14-day T-bill streak. When the 31 December
+2026 KV copy was made two rows deep per poll hour and pruned at these tiers, the
+file came to about 7.2 MB. A database with no rows is dropped before the upload
+step, and the backup script also rejects a file that is not a valid database. The cache stays primary; the KV copy only
 answers a cache miss. A restore checks the downloaded file before it replaces
 the database. If the restore fails, the run starts with no database as before,
 but skips both the cache save and the upload, and the run ends red with the
@@ -337,10 +342,11 @@ than implying the whole address is covered.
 
 PublicNode's free endpoint serves `eth_getLogs` only for ranges that start
 within about 9,800 blocks of the head (measured 2026-12-22); a deeper range is
-refused with HTTP 403. An hourly poll spans about 8,000 blocks, so one delayed
-poll can strand the stored boundary past that window. A keyed archive endpoint
-set in `MONITOR_WALLET_EVENTS_RPC_URL` (NodeReal, key in the URL path, is one)
-reads it again; a six-day backlog clears in about 17 hourly polls.
+refused with HTTP 403. A 30-minute poll spans about 4,000 blocks, so two or
+three delayed polls can strand the stored boundary past that window. A keyed
+archive endpoint set in `MONITOR_WALLET_EVENTS_RPC_URL` (NodeReal, key in the
+URL path, is one) reads it again; a six-day backlog clears in about 12 polls,
+roughly six hours at one poll every 30 minutes.
 
 The first scan records the current block as the boundary and sends nothing: an
 approval from last month is history, not news. Every later scan starts one block
@@ -363,7 +369,7 @@ chunk, so a long outage is read rather than clamped away. One poll reads at most
 transfers in), two for position approvals, and one per position id — 27
 requests with the current config — so one poll sends at most 270 log requests
 instead of the 810 a 30-chunk cap allowed. At about 0.45 s per block that is roughly 12 hours of
-chain per poll, so a day's backlog catches up in about two hourly polls and a
+chain per poll, so a day's backlog catches up in about two polls and a
 week's in about 15. If the backlog is larger, the blocks left are counted as
 pending, named in
 `logs/poll.log`, and named in the next digest's unavailable sentence. The

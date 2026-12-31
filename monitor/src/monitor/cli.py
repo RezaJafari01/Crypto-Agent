@@ -94,11 +94,11 @@ HEAD_MARGIN = 64
 # the current config), so 10 chunks is at most 110 requests per poll rather
 # than the 330 a 30-chunk cap allowed. At the 10,000-block lookback that is
 # 100,000 blocks per poll, about 12 hours of chain at 0.45 s per block: a day's
-# backlog clears in about two hourly polls, and a week's takes about 15.
+# backlog clears in about two polls, and a week's takes about 15.
 MAX_CHUNKS_PER_POLL = 10
 # A backlog is normal while catching up. Only a backlog still present after this
 # long turns the heartbeat red; otherwise a week of catch-up would fail every
-# hourly run and hide a real fault behind expected noise.
+# run and hide a real fault behind expected noise.
 WALLET_BACKLOG_FAIL_HOURS = 24.0
 # Leave room inside the workflow's ten-minute limit for the other reads and
 # sends. A slow node stops the wallet scan instead of killing the whole job.
@@ -519,7 +519,8 @@ def cmd_once(cfg: Config) -> int:
         # an approval cannot be lost between reading and alerting.
         _commit_wallet_scan(store, wallet_scanned_to)
         # Keep the database small enough for the Worker's 10 MB backup limit:
-        # hourly rows for recent days, one row a day after that, nothing older.
+        # full rows for a week, then one row an hour, then one row a day,
+        # nothing older.
         pruned = store.prune_snapshots()
         if pruned:
             print(f"state       rolled up or dropped {pruned} old snapshot row(s)")
