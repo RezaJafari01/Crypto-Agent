@@ -89,6 +89,10 @@ thresholds:
   lp_value_drop_24h: 0.25
   # A tracked token balance falling by this share between polls (critical).
   wallet_balance_drop_fraction: 0.10
+  # Token transfers below this value are dust and stay quiet. Outgoing
+  # transfers of tracked tokens at or above it are critical; incoming ones are
+  # digest tier.
+  wallet_transfer_min_usd: 1
   max_alerts_per_hour: 10
   cooldown_minutes: 60
 
