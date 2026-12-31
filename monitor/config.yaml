@@ -126,7 +126,9 @@ wallet_events:
 # the tick it carries, so a warning arrives in seconds instead of at the next
 # poll. It does not replace the poll: amounts, fees, prices, pool health and
 # wallet history are still read there, and the poll catches anything the socket
-# missed while it was down. Started by `bin/stream start`, never by a poll.
+# missed while it was down. Locally it is started by `bin/stream start`; in
+# GitHub Actions, monitor-stream.yml runs `monitor watch --trigger` every 5
+# hours and wakes the poll instead of alerting itself. Never started by a poll.
 #
 # It is read-only: eth_subscribe asks a node to push logs, and nothing here can
 # sign, approve or send a transaction. The endpoint is separate from the http
@@ -137,7 +139,10 @@ wallet_events:
 # second, then refused a subscription with "You reached Public endpoint rate
 # limit, please upgrade to paid plan" on the next attempt. Publicnode accepts
 # the subscription and never pushes a frame. A keyed URL (dRPC, Chainstack,
-# QuickNode, NodeReal) belongs first in this list.
+# QuickNode, NodeReal) belongs first in this list. The secret
+# MONITOR_LP_STREAM_URLS (comma separated) goes in front of this list when set.
+# When it is unset and MONITOR_WALLET_EVENTS_RPC_URL is a NodeReal https
+# endpoint, its wss:// twin is tried first.
 lp_stream:
   enabled: true
   urls:

@@ -257,6 +257,33 @@ test("every cron trigger is mapped to an existing workflow", async () => {
   }
 });
 
+test("the stream cron dispatches monitor-stream.yml every 5 hours", async () => {
+  const calls = fakeFetch();
+  await worker.scheduled({ cron: "5 */5 * * *" }, env);
+
+  const dispatches = calls.filter(isDispatch);
+  assert.equal(dispatches.length, 1);
+  assert.match(dispatches[0].url, /\/workflows\/monitor-stream\.yml\/dispatches$/);
+  assert.equal(dispatches[0].init.method, "POST");
+});
+
+test("the stream never falls back to the shared worker heartbeat", async () => {
+  const calls = fakeFetch();
+  const hbEnv = {
+    ...env,
+    WORKER_HEARTBEAT_URL: "https://hc-ping.com/shared",
+    WORKER_HEARTBEAT_URL_STREAM: "https://hc-ping.com/stream",
+  };
+  await worker.scheduled({ cron: "5 */5 * * *" }, { ...env, WORKER_HEARTBEAT_URL: "https://hc-ping.com/shared" });
+  let pings = calls.filter((call) => call.url.startsWith("https://hc-ping.com/"));
+  assert.equal(pings.length, 0, "stream must not ping the shared hourly check");
+
+  const calls2 = fakeFetch();
+  await worker.scheduled({ cron: "5 */5 * * *" }, hbEnv);
+  pings = calls2.filter((call) => call.url.startsWith("https://hc-ping.com/"));
+  assert.deepEqual(pings.map((call) => call.url), ["https://hc-ping.com/stream"]);
+});
+
 // ----------------------------------------------------------- state backup
 import { generateKeyPairSync, sign as signBytes } from "node:crypto";
 import { state_response, verify_state_token } from "./src/index.js";

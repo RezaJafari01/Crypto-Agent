@@ -29,6 +29,10 @@ LP_TOKEN_IDS_ENV = "MONITOR_LP_TOKEN_IDS"
 # most providers, so this comes from the environment and replaces the plain
 # public URL in config.yaml when set.
 WALLET_EVENTS_RPC_ENV = "MONITOR_WALLET_EVENTS_RPC_URL"
+# Optional keyed websocket endpoints for the swap fast lane, comma separated.
+# When unset, a NodeReal https log endpoint in WALLET_EVENTS_RPC_ENV is turned
+# into its websocket twin (same key, wss://.../ws/v1/<key>) and tried first.
+LP_STREAM_URLS_ENV = "MONITOR_LP_STREAM_URLS"
 # A key named like this in config.yaml is a hard error: secrets belong in .env.
 SECRET_KEY_RE = re.compile(
     r"(api[_-]?key|apikey|secret|private[_-]?key|passphrase|mnemonic|seed[_-]?phrase|bot[_-]?token)",
@@ -49,6 +53,36 @@ class ConfigError(Exception):
 # FRED does not answer at all, such as the GitHub runner.
 TBILL_SOURCES = ("fred", "yieldwatch")
 DEFAULT_STREAM_URLS = ("wss://bsc.drpc.org", "wss://bsc-rpc.publicnode.com")
+
+
+def derived_stream_url(events_url: str) -> str:
+    """NodeReal's websocket endpoint for an https endpoint, or "" for others.
+
+    NodeReal publishes both forms with the same key in the path:
+    https://<net>.nodereal.io/v1/<key> and wss://<net>.nodereal.io/ws/v1/<key>.
+    Only that exact shape is rewritten; anything else is left alone, so no other
+    provider's keyed URL is guessed at.
+    """
+    if not events_url:
+        return ""
+    try:
+        parts = urlsplit(events_url)
+    except ValueError:
+        return ""
+    host = (parts.hostname or "").lower()
+    if parts.scheme != "https" or not host.endswith(".nodereal.io"):
+        return ""
+    segments = [segment for segment in parts.path.split("/") if segment]
+    if (
+        parts.query
+        or parts.username
+        or parts.password
+        or len(segments) != 2
+        or segments[0] != "v1"
+        or not segments[1]
+    ):
+        return ""
+    return f"wss://{parts.netloc}/ws/v1/{segments[1]}"
 
 
 @dataclass
@@ -578,8 +612,33 @@ def load_config(path: str | os.PathLike | None = None) -> Config:
     for entry in stream_urls:
         candidate = str(entry).strip()
         if not re.match(r"^wss?://", candidate):
-            raise ConfigError(f"lp_stream.url: '{candidate}' is not a ws:// or wss:// URL")
+            # Never echo the value: a keyed URL may have landed in config by
+            # mistake, and the error ends up in a public Actions log.
+            raise ConfigError("lp_stream.urls: each entry must be a ws:// or wss:// URL")
         cleaned_urls.append(candidate)
+    # The environment can name keyed websocket endpoints. A keyed NodeReal https
+    # log endpoint already in WALLET_EVENTS_RPC_ENV is tried first as its
+    # websocket twin, so one secret can serve both lanes when no stream URL is
+    # set. Neither form is ever printed; only the host is, in lp_stream.
+    env_stream = os.environ.get(LP_STREAM_URLS_ENV, "").strip()
+    if env_stream:
+        from_env: list[str] = []
+        for entry in env_stream.split(","):
+            candidate = entry.strip()
+            if not candidate:
+                continue
+            if not re.match(r"^wss?://", candidate):
+                raise ConfigError(
+                    f"{LP_STREAM_URLS_ENV} must be ws:// or wss:// URLs, comma separated"
+                )
+            from_env.append(candidate)
+        if not from_env:
+            raise ConfigError(f"{LP_STREAM_URLS_ENV} is set but names no URL")
+        cleaned_urls = from_env + [u for u in cleaned_urls if u not in from_env]
+    else:
+        derived = derived_stream_url(env_events_url)
+        if derived and derived not in cleaned_urls:
+            cleaned_urls.insert(0, derived)
     stream_idle = float(stream_raw.get("idle_seconds") or LpStream.idle_seconds)
     if stream_idle <= 0:
         raise ConfigError("lp_stream.idle_seconds must be positive")
