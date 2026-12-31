@@ -1402,6 +1402,8 @@ def cmd_report(cfg: Config, days: int, end: str | None) -> int:
         end_at = parse_end(end)
     except ValueError as exc:
         return _fail(f"report --end: {exc}")
+    if not cfg.db_path.exists():
+        return _fail(f"report: state database not found: {cfg.db_path}")
     with _open(cfg) as store:
         report = build_report(cfg, store, days=days, end=end_at)
     print(report.text)

@@ -203,5 +203,14 @@ def test_the_cli_reports_the_window_and_exits_by_the_verdict(cfg, capsys):
     assert "at least 1" in capsys.readouterr().err
 
 
+def test_the_report_fails_when_the_database_is_missing(cfg, capsys):
+    assert not cfg.db_path.exists()
+    assert cli.cmd_report(cfg, 7, "2026-12-20T00:00:00Z") == 1
+    err = capsys.readouterr().err
+    assert "report: state database not found" in err
+    assert str(cfg.db_path) in err
+    assert not cfg.db_path.exists()
+
+
 def test_bookkeeping_rows_do_not_count_as_observations():
     assert {"last_run", "scan_block", "positions_complete"} <= BOOKKEEPING_KEYS
