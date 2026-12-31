@@ -27,8 +27,10 @@ matched slot0's tick on every pool.
 from __future__ import annotations
 
 import json
+import re
 import time
 from dataclasses import replace
+from urllib.parse import urlsplit
 
 import websocket
 from websocket import WebSocketTimeoutException
@@ -38,7 +40,7 @@ from ..notify import Notifier
 from ..positionstate import load_prior, record, zone
 from ..rules import Event, range_events_for
 from ..store import Store, utc_now
-from .lp import LPFetchError, Position, fetch_positions
+from .lp import LPFetchError, Position, band_zone, fetch_positions
 
 SOURCE = "lp_stream"
 # Swap(address,address,int256,int256,uint160,uint128,int24,uint128,uint128)
@@ -56,6 +58,30 @@ SUBSCRIBE_SECONDS = 20.0
 # still far inside the poll's cadence, so a lane that is waiting here costs
 # latency, never coverage.
 MAX_BACKOFF = 300.0
+# The trigger lane wakes the poll at most this often. One wake-up is a whole
+# poll run, and a price bouncing on an edge must not queue a run per swap.
+TRIGGER_MIN_SECONDS = 300.0
+# How often a quiet socket is checked for a pending wake-up. The idle rule
+# still treats the socket as dead only after idle_seconds of real silence.
+TRIGGER_TICK_SECONDS = 30.0
+
+URL_RE = re.compile(r"(?:wss?|https?)://[^\s'\"<>]+")
+
+
+def safe_url(url: str) -> str:
+    """Scheme and host only: keyed paths and queries never reach a log."""
+    try:
+        parts = urlsplit(str(url))
+    except ValueError:
+        return "?"
+    if not parts.scheme or not parts.hostname:
+        return "?"
+    return f"{parts.scheme}://{parts.hostname}"
+
+
+def scrub(text: str) -> str:
+    """Replace any URL in a message with its host, so a keyed path cannot leak."""
+    return URL_RE.sub(lambda m: safe_url(m.group(0)), str(text))
 
 
 class StreamError(Exception):
@@ -267,6 +293,234 @@ def _consume(
             out(f"  [{event.severity}] {event.rule}: {delivery}{suffix}")
 
 
+def _fresh_positions(cfg: Config, out) -> list[Position]:
+    """Bands from chain for the trigger lane: no stored state is read or written."""
+    try:
+        positions, issues = fetch_positions(cfg)
+    except LPFetchError as exc:
+        raise StreamError(f"cannot read the positions: {exc}") from exc
+    for issue in issues:
+        out(f"stream  unavailable {issue}")
+    return positions
+
+
+class EdgeTrigger:
+    """Decides when a swap event is worth waking the poll for.
+
+    Pure decision state: the socket loop owns the network, this owns the rule.
+    Positions are reseeded on each band refresh. A swap that moves any position
+    into a different in-range/edge-window state marks a wake-up pending, and one
+    wake-up goes out at most once per `min_seconds`.
+    """
+
+    def __init__(
+        self,
+        cfg: Config,
+        positions: list[Position],
+        min_seconds: float = TRIGGER_MIN_SECONDS,
+    ):
+        self.cfg = cfg
+        self.min_seconds = min_seconds
+        self.positions = positions
+        self.states = {pos.token_id: self._state(pos, pos.tick) for pos in positions}
+        self.pending = False
+        self.last_dispatch = float("-inf")
+
+    def _state(self, pos: Position, tick: int) -> tuple[bool, int]:
+        in_range = pos.tick_lower <= tick < pos.tick_upper
+        return in_range, band_zone(
+            tick, pos.tick_lower, pos.tick_upper,
+            self.cfg.thresholds.lp_range_warn_fraction,
+        )
+
+    def reseed(self, positions: list[Position]) -> None:
+        self.positions = positions
+        self.states = {pos.token_id: self._state(pos, pos.tick) for pos in positions}
+
+    def due(self, now: float) -> bool:
+        return self.pending and now - self.last_dispatch >= self.min_seconds
+
+    def on_swap(self, log: dict, now: float) -> bool:
+        """Record one log; return True when a wake-up is due right now."""
+        pool = str(log.get("address") or "").lower()
+        tick = swap_tick(log)
+        if tick is not None:
+            for pos in self.positions:
+                if pos.pool.lower() != pool:
+                    continue
+                state = self._state(pos, tick)
+                if state != self.states.get(pos.token_id):
+                    self.states[pos.token_id] = state
+                    self.pending = True
+        return self.due(now)
+
+    def dispatched(self, now: float, ok: bool) -> None:
+        self.last_dispatch = now
+        if ok:
+            self.pending = False
+
+
+def _consume_trigger(
+    ws,
+    trigger: EdgeTrigger,
+    dispatch,
+    out,
+    deadline: float | None,
+    idle_seconds: float,
+    refresh_at: float,
+    clock=time.monotonic,
+) -> bool:
+    """Read frames until the socket dies, the window ends or the bands are due.
+
+    Returns True when the positions should be re-read, False when the window
+    ended. `dispatch()` returns "" on success or a short failure reason.
+    """
+    last_frame = clock()
+    while True:
+        now = clock()
+        if now >= refresh_at:
+            return True
+        if trigger.due(now):
+            reason = dispatch()
+            trigger.dispatched(now, reason == "")
+            if reason == "":
+                out(f"trigger woke the poll at {utc_now()}")
+            else:
+                out(
+                    f"trigger could not wake the poll ({scrub(reason)});"
+                    " will try again"
+                )
+        if deadline is not None:
+            remaining = deadline - now
+            if remaining <= 0:
+                return False
+            limit = min(idle_seconds, remaining)
+        else:
+            limit = idle_seconds
+        ws.settimeout(min(limit, TRIGGER_TICK_SECONDS))
+        try:
+            raw = ws.recv()
+        except WebSocketTimeoutException:
+            silent = clock() - last_frame
+            if silent >= idle_seconds:
+                raise StreamError(
+                    f"no frame in {silent:.0f}s; treating the socket as dead"
+                ) from None
+            if deadline is not None and clock() >= deadline:
+                return False
+            continue
+        last_frame = clock()
+        if not raw:
+            raise StreamError("the node closed the subscription")
+        try:
+            message = json.loads(raw)
+        except ValueError:
+            raise StreamError("the node sent something that is not JSON") from None
+        params = message.get("params") if isinstance(message, dict) else None
+        if not isinstance(params, dict) or "result" not in params:
+            continue                      # a reply, a notice, a ping echo
+        trigger.on_swap(params["result"], clock())
+
+
+def trigger_watch(
+    cfg: Config,
+    dispatch,
+    out=print,
+    seconds: float | None = None,
+    clock=time.monotonic,
+    min_seconds: float = TRIGGER_MIN_SECONDS,
+) -> int:
+    """Wake the poll when a swap moves a position near or across a band edge.
+
+    This lane never sends an alert and keeps no state of its own. The poll owns
+    the alert log, cooldowns and the shared database, so firing it keeps every
+    message identical to the hourly one and avoids a second copy of a crossing
+    sent by two alert paths. A dead socket costs latency, not coverage: the
+    hourly poll still reads everything.
+    """
+    settings = cfg.lp_stream
+    if not settings.enabled:
+        raise StreamError(
+            "lp_stream is disabled in config.yaml; set lp_stream.enabled: true to run it"
+        )
+    deadline = clock() + seconds if seconds else None
+    urls = settings.urls or list(DEFAULT_STREAM_URLS)
+    positions: list[Position] = []
+    pools: list[str] = []
+    trigger: EdgeTrigger | None = None
+    refreshed = 0.0
+    backoff = 1.0
+    attempt = 0
+
+    while deadline is None or clock() < deadline:
+        if not pools or clock() - refreshed > settings.refresh_minutes * 60:
+            try:
+                positions = _fresh_positions(cfg, out)
+            except StreamError as exc:
+                out(f"stream  {scrub(exc)}; retrying in {backoff:.0f}s")
+                _sleep(backoff, deadline)
+                backoff = min(backoff * 2, MAX_BACKOFF)
+                continue
+            pools = sorted(by_pool(positions))
+            trigger = EdgeTrigger(cfg, positions, min_seconds)
+            refreshed = clock()
+            if not pools:
+                out("stream  no lp position to watch; the poll is all there is")
+                return 1
+            out(
+                f"stream  trigger watching {len(pools)} pool(s) for"
+                f" {len(positions)} position(s)"
+            )
+
+        url = urls[attempt % len(urls)]
+        ws = None
+        refresh = False
+        try:
+            ws = websocket.create_connection(
+                url,
+                timeout=settings.connect_seconds,
+                header=[f"User-Agent: {USER_AGENT}"],
+            )
+            _subscribe(ws, pools)
+            out(f"stream  trigger subscribed at {utc_now()} via {safe_url(url)}")
+            backoff = 1.0
+            attempt = 0
+            refresh = _consume_trigger(
+                ws,
+                trigger,
+                dispatch,
+                out,
+                deadline,
+                settings.idle_seconds,
+                refreshed + settings.refresh_minutes * 60,
+                clock,
+            )
+        except StreamError as exc:
+            out(f"stream  {safe_url(url)}: {scrub(exc)}; next endpoint in {backoff:.0f}s")
+            attempt += 1
+        except Exception as exc:  # noqa: BLE001 - any transport failure is a reconnect
+            out(
+                f"stream  {safe_url(url)}: connection failed: {type(exc).__name__}:"
+                f" {scrub(exc)}; next endpoint in {backoff:.0f}s"
+            )
+            attempt += 1
+        finally:
+            if ws is not None:
+                try:
+                    ws.close()
+                except Exception:  # noqa: BLE001 - closing a dead socket may fail
+                    pass
+
+        if deadline is not None and clock() >= deadline:
+            break
+        if refresh:
+            refreshed = 0.0
+            continue
+        _sleep(backoff, deadline)
+        backoff = min(backoff * 2, MAX_BACKOFF)
+    return 0
+
+
 def watch(
     cfg: Config,
     store: Store,
@@ -297,7 +551,7 @@ def watch(
             try:
                 positions = _positions(cfg, store, out)
             except StreamError as exc:
-                out(f"stream  {exc}; retrying in {backoff:.0f}s")
+                out(f"stream  {scrub(exc)}; retrying in {backoff:.0f}s")
                 _sleep(backoff, deadline)
                 backoff = min(backoff * 2, MAX_BACKOFF)
                 continue
@@ -323,7 +577,7 @@ def watch(
             )
             _subscribe(ws, pools)
             store.replace_snapshot(SOURCE, "connected_at", 1, "BOOL", utc_now())
-            out(f"stream  subscribed at {utc_now()} via {url}")
+            out(f"stream  subscribed at {utc_now()} via {safe_url(url)}")
             backoff = 1.0
             attempt = 0                # this endpoint works; try it first again
             refresh = _consume(
@@ -339,12 +593,12 @@ def watch(
             )
             stopped = not refresh
         except StreamError as exc:
-            out(f"stream  {url}: {exc}; next endpoint in {backoff:.0f}s")
+            out(f"stream  {safe_url(url)}: {scrub(exc)}; next endpoint in {backoff:.0f}s")
             attempt += 1
         except Exception as exc:  # noqa: BLE001 - any transport failure is a reconnect
             out(
-                f"stream  {url}: connection failed: {type(exc).__name__}: {exc};"
-                f" next endpoint in {backoff:.0f}s"
+                f"stream  {safe_url(url)}: connection failed: {type(exc).__name__}:"
+                f" {scrub(exc)}; next endpoint in {backoff:.0f}s"
             )
             attempt += 1
         finally:

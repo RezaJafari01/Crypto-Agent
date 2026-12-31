@@ -23,6 +23,9 @@ export const WORKFLOWS = {
   "17 * * * *": "monitor-alerts.yml",
   "7 * * * *": "monitor-digest.yml",
   "23 5 * * *": "monitor-live-check.yml",
+  // The swap fast lane. Each run lasts about 5h45m, so the next dispatch is
+  // queued by the workflow's own concurrency group and starts when it ends.
+  "5 */5 * * *": "monitor-stream.yml",
 };
 
 // A separate check per workflow is what makes a dead-man switch meaningful:
@@ -31,6 +34,7 @@ const HEARTBEAT_ENV = {
   "monitor-alerts.yml": "WORKER_HEARTBEAT_URL_ALERTS",
   "monitor-digest.yml": "WORKER_HEARTBEAT_URL_DIGEST",
   "monitor-live-check.yml": "WORKER_HEARTBEAT_URL_LIVE",
+  "monitor-stream.yml": "WORKER_HEARTBEAT_URL_STREAM",
 };
 
 const API = "https://api.github.com";
@@ -107,7 +111,19 @@ async function dispatch_with_retry(env, workflow) {
 
 function heartbeat_url(env, workflow) {
   const name = HEARTBEAT_ENV[workflow];
-  return ((name && env[name]) || env.WORKER_HEARTBEAT_URL || "").trim();
+  if (!name) {
+    return "";
+  }
+  const own = (env[name] || "").trim();
+  if (own) {
+    return own;
+  }
+  // The stream is dispatched every 5 hours, not hourly. Letting it fall back
+  // to the shared URL could keep the hourly poll's check green on its own.
+  if (workflow === "monitor-stream.yml") {
+    return "";
+  }
+  return (env.WORKER_HEARTBEAT_URL || "").trim();
 }
 
 async function ping_heartbeat(env, workflow, failed) {
@@ -162,6 +178,175 @@ async function alert_failure(env, workflow, detail) {
   }
 }
 
+// ------------------------------------------------------------ state backup
+//
+// The poll and digest jobs keep monitor/data/monitor.db in an Actions cache,
+// which is the only copy of the rule history. This route keeps an off-cache
+// copy in Workers KV. Callers authenticate with a short-lived GitHub OIDC
+// token instead of a shared secret: the token names this repository, the main
+// branch and the audience below, and the Worker verifies its RS256 signature
+// against GitHub's published keys. The backup holds balances and position ids,
+// so an unauthenticated request gets 401 and nothing else.
+const STATE_AUDIENCE = "crypto-monitor-state";
+const OIDC_ISSUER = "https://token.actions.githubusercontent.com";
+const STATE_KEY = "monitor-db";
+// The database is about 1.5 MB; this leaves plenty of room and still refuses
+// an oversized write before it reaches KV (whose value limit is 25 MiB).
+const MAX_STATE_BYTES = 10 * 1024 * 1024;
+
+function base64url_bytes(part) {
+  const padded = part.replace(/-/g, "+").replace(/_/g, "/") +
+    "===".slice((part.length + 3) % 4);
+  const raw = atob(padded);
+  const bytes = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i++) {
+    bytes[i] = raw.charCodeAt(i);
+  }
+  return bytes;
+}
+
+function json_part(part) {
+  return JSON.parse(new TextDecoder().decode(base64url_bytes(part)));
+}
+
+export async function verify_state_token(
+  authorization,
+  env,
+  fetchImpl = globalThis.fetch,
+  nowSeconds = Math.floor(Date.now() / 1000),
+) {
+  const match = /^Bearer\s+(\S+)$/i.exec((authorization || "").trim());
+  if (!match) {
+    return false;
+  }
+  const parts = match[1].split(".");
+  if (parts.length !== 3) {
+    return false;
+  }
+  let header;
+  let payload;
+  try {
+    header = json_part(parts[0]);
+    payload = json_part(parts[1]);
+  } catch {
+    return false;
+  }
+  if (!header || header.alg !== "RS256" || !header.kid) {
+    return false;
+  }
+  if (payload.iss !== OIDC_ISSUER) {
+    return false;
+  }
+  const aud = payload.aud;
+  const audOk = aud === STATE_AUDIENCE ||
+    (Array.isArray(aud) && aud.includes(STATE_AUDIENCE));
+  if (!audOk) {
+    return false;
+  }
+  const repo = env.GITHUB_REPO || "RezaJafari01/Crypto-Agent";
+  if (payload.repository !== repo || payload.ref !== "refs/heads/main") {
+    return false;
+  }
+  if (typeof payload.exp !== "number" || payload.exp <= nowSeconds) {
+    return false;
+  }
+  if (typeof payload.nbf === "number" && payload.nbf > nowSeconds + 60) {
+    return false;
+  }
+  let jwks;
+  try {
+    const response = await fetchImpl(`${OIDC_ISSUER}/.well-known/jwks`, {
+      headers: { "User-Agent": "crypto-monitor-cron" },
+      signal: AbortSignal.timeout(5_000),
+    });
+    if (!response.ok) {
+      return false;
+    }
+    jwks = await response.json();
+  } catch {
+    return false;
+  }
+  const key = (jwks.keys || []).find(
+    (candidate) => candidate.kid === header.kid && candidate.kty === "RSA",
+  );
+  if (!key) {
+    return false;
+  }
+  try {
+    const imported = await crypto.subtle.importKey(
+      "jwk",
+      { kty: key.kty, n: key.n, e: key.e },
+      { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
+      false,
+      ["verify"],
+    );
+    return await crypto.subtle.verify(
+      "RSASSA-PKCS1-v1_5",
+      imported,
+      base64url_bytes(parts[2]),
+      new TextEncoder().encode(`${parts[0]}.${parts[1]}`),
+    );
+  } catch {
+    return false;
+  }
+}
+
+export async function state_response(
+  request,
+  env,
+  fetchImpl = globalThis.fetch,
+) {
+  if (!(await verify_state_token(request.headers.get("Authorization"), env, fetchImpl))) {
+    return new Response("unauthorized\n", {
+      status: 401,
+      headers: { "content-type": "text/plain; charset=utf-8" },
+    });
+  }
+  if (!env.STATE) {
+    return new Response("state store not configured\n", {
+      status: 503,
+      headers: { "content-type": "text/plain; charset=utf-8" },
+    });
+  }
+  if (request.method === "GET") {
+    const stored = await env.STATE.get(STATE_KEY, { type: "arrayBuffer" });
+    if (!stored) {
+      return new Response("no backup\n", {
+        status: 404,
+        headers: { "content-type": "text/plain; charset=utf-8" },
+      });
+    }
+    return new Response(stored, {
+      status: 200,
+      headers: {
+        "content-type": "application/octet-stream",
+        "cache-control": "no-store",
+      },
+    });
+  }
+  if (request.method === "PUT") {
+    const body = await request.arrayBuffer();
+    if (!body.byteLength) {
+      return new Response("empty body\n", {
+        status: 400,
+        headers: { "content-type": "text/plain; charset=utf-8" },
+      });
+    }
+    if (body.byteLength > MAX_STATE_BYTES) {
+      return new Response("too large\n", {
+        status: 413,
+        headers: { "content-type": "text/plain; charset=utf-8" },
+      });
+    }
+    await env.STATE.put(STATE_KEY, body);
+    return new Response(null, { status: 204 });
+  }
+  return new Response("method not allowed\n", {
+    status: 405,
+    headers: { allow: "GET, PUT", "content-type": "text/plain; charset=utf-8" },
+  });
+}
+
 export default {
   async scheduled(event, env) {
     const workflow = WORKFLOWS[event.cron];
@@ -181,7 +366,11 @@ export default {
     console.log(`crypto-monitor-cron: dispatched ${workflow} on ${target(env).ref}`);
   },
 
-  async fetch() {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    if (url.pathname === "/state") {
+      return state_response(request, env);
+    }
     return new Response("crypto-monitor-cron: scheduled trigger only\n", {
       status: 404,
       headers: { "content-type": "text/plain; charset=utf-8" },

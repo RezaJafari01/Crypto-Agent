@@ -21,6 +21,7 @@ on:
 
 permissions:
   contents: read
+  id-token: write   # short-lived token for the Cloudflare state backup
 
 # The poll and this job share one state database, and a cache entry cannot be
 # rewritten. The same group name in monitor-alerts.yml makes them take turns, so
@@ -53,6 +54,31 @@ jobs:
           key: monitor-db-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             monitor-db-
+
+      # The Actions cache is the only copy of the rule history. When it misses,
+      # fetch the last backup the Worker keeps in KV; auth is a short-lived
+      # GitHub OIDC token, so no shared secret lives in this repository. A
+      # failed restore leaves no database, which the monitor reports as a gap.
+      - name: Restore the state database from the backup
+        if: hashFiles('monitor/data/monitor.db') == ''
+        env:
+          STATE_BACKUP_URL: https://crypto-monitor-cron.rj-jafaryreza.workers.dev/state
+          STATE_AUDIENCE: crypto-monitor-state
+        run: |
+          set -euo pipefail
+          mkdir -p data
+          token="$(curl -fsS --max-time 15 \
+            -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${STATE_AUDIENCE}" \
+            | python3 -c 'import json,sys; print(json.load(sys.stdin)["value"])' 2>/dev/null || true)"
+          if [ -n "$token" ] && curl -fsS --max-time 60 \
+            -H "Authorization: Bearer ${token}" \
+            -o data/monitor.db "${STATE_BACKUP_URL}"; then
+            echo "state restored from the Worker backup"
+          else
+            rm -f data/monitor.db
+            echo "no Worker backup restored"
+          fi
 
       - name: Install dependencies
         run: pip install -r requirements.txt
@@ -101,6 +127,30 @@ jobs:
         with:
           path: monitor/data/monitor.db
           key: monitor-db-${{ github.run_id }}-${{ github.run_attempt }}
+
+      # Best-effort off-cache copy. A failure is annotated on the run page but
+      # does not fail the job: the Actions cache still holds the state, and the
+      # heartbeat reports the run itself.
+      - name: Back up the state database
+        if: always() && hashFiles('monitor/data/monitor.db') != ''
+        env:
+          STATE_BACKUP_URL: https://crypto-monitor-cron.rj-jafaryreza.workers.dev/state
+          STATE_AUDIENCE: crypto-monitor-state
+        run: |
+          set -uo pipefail
+          token="$(curl -fsS --max-time 15 \
+            -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${STATE_AUDIENCE}" \
+            | python3 -c 'import json,sys; print(json.load(sys.stdin)["value"])' 2>/dev/null || true)"
+          if [ -z "$token" ]; then
+            echo "::warning::state backup skipped: no OIDC token"
+            exit 0
+          fi
+          if ! curl -fsS --max-time 60 -X PUT \
+            -H "Authorization: Bearer ${token}" \
+            --data-binary @data/monitor.db "${STATE_BACKUP_URL}"; then
+            echo "::warning::state backup upload failed"
+          fi
 
       # It runs from the repo root so it still works when checkout fails.
       - name: Report a failed digest

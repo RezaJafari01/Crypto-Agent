@@ -23,6 +23,7 @@ from .fetch.wallet_events import (
     Approval,
     PositionApproval,
     PositionMove,
+    TokenTransfer,
 )
 from .fetch.yields import TB_SOURCE, YieldRead
 from .store import Store, iso, parse_iso, utc_now
@@ -46,6 +47,11 @@ RULE_POSITION_MOVED = "lp_position_moved"
 RULE_LP_APPROVAL = "lp_position_approval"
 RULE_LP_VALUE_DROP = "lp_value_drop_24h"
 RULE_WALLET_BALANCE_DROP = "wallet_balance_drop"
+RULE_TOKEN_TRANSFER = "wallet_token_transfer"
+RULE_DEGRADED = "monitor_degraded"
+# The poll's own markers live under this source; the digest's staleness check
+# skips it, so a marker here is never mistaken for a fetched reading.
+POLL_MARKER_SOURCE = "poll"
 
 YIELD_AVG_DAYS = 30          # the window a venue's own average comes from
 YIELD_AVG_MIN_DAYS = 20      # daily reads before that average means anything
@@ -639,12 +645,14 @@ def _wallet_balance_events(
     store: Store,
     balances: dict[str, float] | None,
     previous: dict[str, tuple[float, str]] | None,
+    explained: set[str] | frozenset[str] = frozenset(),
 ) -> tuple[list[Event], Armed]:
     """Speak when a tracked token balance falls between two reads.
 
     The monitor cannot see whether you signed the transfer, so the message says
     that plainly. A balance that only moved because the wallet was empty before
-    is not a drop.
+    is not a drop. A symbol whose outgoing transfer is already reported this run
+    is skipped: the transfer message says the same thing with the detail.
     """
     rule = RULE_WALLET_BALANCE_DROP
     if balances is None:
@@ -654,6 +662,8 @@ def _wallet_balance_events(
     th = cfg.thresholds
     events: list[Event] = []
     for symbol, current in sorted(balances.items()):
+        if symbol in explained:
+            continue
         old = previous.get(symbol)
         if old is None:
             continue
@@ -1284,9 +1294,140 @@ def wallet_event_events(
     return events
 
 
+def _token_transfer_events(
+    cfg: Config,
+    store: Store,
+    transfers: list[TokenTransfer],
+    quotes: list[Quote],
+) -> tuple[list[Event], set[str]]:
+    """Speak for each tracked-token transfer the wallet sent or received.
+
+    Outgoing transfers are critical: a balance can leave the address without
+    any rule having seen it. Incoming transfers stay digest tier. Transfers
+    below `wallet_transfer_min_usd` are dust and stay quiet; when no price is
+    available the transfer is not dropped just because it cannot be valued.
+
+    Returns the events and the symbols with an outgoing event, so the balance
+    drop rule does not say the same thing a second time in the same run.
+    """
+    th = cfg.thresholds
+    by_symbol = {q.symbol: q for q in quotes}
+    events: list[Event] = []
+    sent_symbols: set[str] = set()
+    for transfer in transfers:
+        if transfer.amount <= 0:
+            continue
+        quote = by_symbol.get(transfer.symbol)
+        usd = transfer.amount * quote.price if quote and quote.price > 0 else None
+        if usd is not None and usd < th.wallet_transfer_min_usd:
+            continue
+        fingerprint = (
+            f"token_transfer:{transfer.direction}:{transfer.symbol}:"
+            f"{transfer.tx.lower()}:{transfer.log_index}"
+        )
+        if _seen_recently(store, fingerprint, th.cooldown_minutes):
+            continue
+        amount = f"{transfer.amount:,.6g} {transfer.symbol}"
+        if usd is not None:
+            amount += f" ({_money(usd)})"
+        if transfer.direction == "out":
+            sent_symbols.add(transfer.symbol)
+            severity = "critical"
+            headline = f"Wallet sent {amount}"
+            peer = f"to {_short(transfer.to_addr)}"
+            meaning = (
+                "A token balance falls only when tokens leave the address or the "
+                "token is rebased. The monitor cannot tell whether this was your "
+                "transaction; check the wallet history if you did not move it."
+            )
+        else:
+            severity = "digest"
+            headline = f"Wallet received {amount}"
+            peer = f"from {_short(transfer.from_addr)}"
+            meaning = (
+                "Tokens entered the address. The monitor cannot tell who sent them "
+                "or why; treat an unexpected transfer with care."
+            )
+        events.append(
+            Event(
+                rule=RULE_TOKEN_TRANSFER,
+                severity=severity,
+                fingerprint=fingerprint,
+                message=(
+                    f"{headline}\n"
+                    f"{peer}, tx {transfer.tx}, block {transfer.block},"
+                    f" read {transfer.observed_at}\n"
+                    f"{meaning} Only token contracts listed in config.yaml are watched."
+                ),
+            )
+        )
+    return events, sent_symbols
+
+
+def _degraded_events(
+    store: Store, sources: dict[str, bool] | None
+) -> tuple[list[Event], Armed]:
+    """One alert when more than half of this run's sources failed.
+
+    The spec asks for one message that the monitor is degraded and then quiet.
+    An episode is tracked through the alert log itself: the alert is recorded
+    when it is raised, so a crash before delivery cannot silence the retry. A
+    healthy run after that alert writes `sources_recovered_at`; the next
+    degraded stretch then speaks once more.
+    """
+    rule = RULE_DEGRADED
+    if not sources:
+        return [], Armed(rule, False, "source health not reported this run")
+    total = len(sources)
+    failed = sorted(name for name, ok in sources.items() if not ok)
+    degraded = len(failed) * 2 > total
+    latest = store.conn.execute(
+        "SELECT time FROM alerts WHERE rule=? ORDER BY time DESC, id DESC LIMIT 1",
+        (rule,),
+    ).fetchone()
+    recovered = store.latest_snapshot(
+        "sources_recovered_at", source=POLL_MARKER_SOURCE
+    )
+    spoke_this_episode = latest is not None and (
+        recovered is None or recovered["time"] < latest["time"]
+    )
+    if not degraded:
+        if spoke_this_episode:
+            store.replace_snapshot(
+                POLL_MARKER_SOURCE, "sources_recovered_at", 1, "STAMP", utc_now()
+            )
+        return [], Armed(rule, True)
+    if spoke_this_episode:
+        return [], Armed(rule, True)
+    names = ", ".join(failed)
+    meaning = (
+        "More than half of what this monitor reads is unavailable, so most rules "
+        "are not being checked right now. The poll keeps trying every run; check "
+        "`monitor status` or the run log for the cause. This message repeats only "
+        "after a run reads everything again."
+    )
+    return [
+        Event(
+            rule=rule,
+            severity="critical",
+            fingerprint="monitor_degraded",
+            message=(
+                f"Monitor degraded: {len(failed)} of {total} sources failed this run\n"
+                f"Unavailable: {names}. Read at {utc_now()}.\n"
+                f"{meaning}"
+            ),
+        )
+    ], Armed(rule, True)
+
+
 def wallet_events_status(cfg: Config, store: Store) -> list[Armed]:
     """Whether the wallet-history rules have what they need, from stored state."""
-    rules = (RULE_APPROVAL, RULE_POSITION_MOVED, RULE_LP_APPROVAL)
+    rules = (
+        RULE_APPROVAL,
+        RULE_POSITION_MOVED,
+        RULE_LP_APPROVAL,
+        RULE_TOKEN_TRANSFER,
+    )
     if not cfg.wallet_events.enabled:
         reason = "wallet_events is disabled in config.yaml"
         return [Armed(rule, False, reason) for rule in rules]
@@ -1319,6 +1460,8 @@ def evaluate(
     wallet_scan: tuple[bool, str] | None = None,
     balances: dict[str, float] | None = None,
     previous_balances: dict[str, tuple[float, str]] | None = None,
+    transfers: list[TokenTransfer] | tuple[()] = (),
+    sources: dict[str, bool] | None = None,
 ) -> tuple[list[Event], list[Armed]]:
     events: list[Event] = []
 
@@ -1350,8 +1493,12 @@ def evaluate(
     value_events, value_state = _lp_value_events(cfg, store, list(positions))
     events.extend(value_events)
 
+    transfer_events, explained_symbols = _token_transfer_events(
+        cfg, store, list(transfers), quotes
+    )
+    events.extend(transfer_events)
     balance_drop_events, balance_drop_state = _wallet_balance_events(
-        cfg, store, balances, previous_balances
+        cfg, store, balances, previous_balances, explained_symbols
     )
     events.extend(balance_drop_events)
 
@@ -1379,13 +1526,17 @@ def evaluate(
     )
     wallet_states = [
         Armed(rule, scan_ok, "" if scan_ok else scan_reason)
-        for rule in (RULE_APPROVAL, RULE_POSITION_MOVED, RULE_LP_APPROVAL)
+        for rule in (
+            RULE_APPROVAL, RULE_POSITION_MOVED, RULE_LP_APPROVAL, RULE_TOKEN_TRANSFER
+        )
     ]
+    degraded_events, degraded_state = _degraded_events(store, sources)
+    events.extend(degraded_events)
 
     return events, [
         depeg_state, portfolio_state, balance_state, range_state, near_state,
         apr_state, *health_states, value_state, balance_drop_state, watch_state,
-        *rate_states, *wallet_states, gas_state,
+        *rate_states, *wallet_states, degraded_state, gas_state,
     ]
 
 

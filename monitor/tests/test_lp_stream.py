@@ -282,3 +282,162 @@ def test_the_first_swap_records_state_even_with_nothing_to_say(cfg, store, posit
     assert int(stored["value"]) == 0
     assert pos.was_in_range is False
     assert pos.prior_edge_zone == 0
+
+
+# --------------------------------------------------------- trigger fast lane
+class FrameSocket:
+    """Delivers the given frames in order, then times out."""
+
+    def __init__(self, frames):
+        self.frames = list(frames)
+
+    def settimeout(self, seconds):
+        pass
+
+    def recv(self):
+        if not self.frames:
+            raise WebSocketTimeoutException("timed out")
+        return self.frames.pop(0)
+
+
+def subscription_frame(log: dict) -> str:
+    return json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "method": "eth_subscription",
+            "params": {"subscription": "0x1", "result": log},
+        }
+    )
+
+
+def test_the_trigger_marks_a_pending_wakeup_only_on_a_state_change(cfg, position):
+    from monitor.fetch.lp_stream import EdgeTrigger
+
+    pos = position(tick=8000)                      # in band, clear of both edges
+    trigger = EdgeTrigger(cfg, [pos], min_seconds=300.0)
+
+    assert trigger.on_swap(swap_log(8000), 0.0) is False     # no change
+    assert trigger.pending is False
+    assert trigger.on_swap(swap_log(6950), 10.0) is True    # into lower window
+    assert trigger.pending is True
+
+    # One wake-up is a whole poll run: no second one inside the cooldown.
+    trigger.dispatched(10.0, ok=True)
+    assert trigger.pending is False
+    assert trigger.last_dispatch == 10.0
+    assert trigger.on_swap(swap_log(6800), 20.0) is False   # now out of range
+    assert trigger.pending is True
+    assert trigger.on_swap(swap_log(6800), 25.0) is False   # same state, no wake
+    assert trigger.due(309.0) is False
+    assert trigger.due(310.0) is True
+
+
+def test_a_failed_wakeup_stays_pending_until_it_goes_out(cfg, position):
+    from monitor.fetch.lp_stream import EdgeTrigger
+
+    pos = position(tick=8000)
+    trigger = EdgeTrigger(cfg, [pos], min_seconds=300.0)
+    assert trigger.on_swap(swap_log(6800), 0.0) is True
+    trigger.dispatched(0.0, ok=False)
+    assert trigger.pending is True
+    assert trigger.due(1.0) is False
+    assert trigger.due(300.0) is True
+
+
+def test_the_trigger_loop_dispatches_once_for_one_crossing(cfg):
+    from monitor.fetch.lp_stream import EdgeTrigger, _consume_trigger
+    from monitor.store import utc_now as _utc_now
+
+    pos = dict(
+        token_id=1, pair="CAKE/USDT", pool=POOL, fee=2500,
+        symbol0="CAKE", symbol1="USDT", tick_lower=6900, tick_upper=10950,
+        tick=8000, liquidity=10**18, amount0=1.0, amount1=1.0,
+        fees0=0.0, fees1=0.0, observed_at=_utc_now(),
+    )
+    from monitor.fetch.lp import Position
+
+    built = Position(**pos)
+    trigger = EdgeTrigger(cfg, [built], min_seconds=300.0)
+    calls = []
+    frames = [
+        subscription_frame(swap_log(6800)),
+        subscription_frame(swap_log(6800)),
+    ]
+    stopped = _consume_trigger(
+        FrameSocket(frames), trigger,
+        lambda: (calls.append(1) or ""),
+        lambda *_: None,
+        deadline=10.0,
+        idle_seconds=60.0,
+        refresh_at=1e9,
+        clock=ticking_clock(1.0),
+    )
+    assert stopped is False
+    assert calls == [1]
+
+
+def test_a_keyed_url_is_never_printed(cfg, capsys, monkeypatch):
+    from monitor import cli
+    from monitor.fetch import lp_stream
+
+    key = "supersecretkey1234567890"
+    url = f"wss://bsc-mainnet.nodereal.io/ws/v1/{key}"
+    cfg.lp_stream.urls = [url]
+
+    class RefusingSocket:
+        def __init__(self, *a, **k):
+            pass
+
+        def send(self, data):
+            pass
+
+        def settimeout(self, seconds):
+            pass
+
+        def recv(self):
+            raise RuntimeError(f"handshake failed for {url}?token={key}")
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(lp_stream.websocket, "create_connection", RefusingSocket)
+    monkeypatch.setattr(lp_stream, "fetch_positions", lambda _cfg: ([], []))
+    assert cli.cmd_watch(cfg, seconds=0.5, trigger=True) in (0, 1)
+    # A loop that never got a position returns before connecting; either way
+    # nothing printed may carry the key.
+    out = capsys.readouterr().out
+    assert key not in out
+    assert lp_stream.safe_url(url) == "wss://bsc-mainnet.nodereal.io"
+    assert key not in lp_stream.scrub(f"boom {url} more")
+
+
+def test_dispatch_polls_monitor_alerts_with_the_workflow_token(monkeypatch):
+    from monitor import cli
+
+    seen = {}
+
+    class Resp:
+        status_code = 204
+
+    def fake_post(url, json=None, timeout=None, headers=None):
+        seen.update(url=url, json=json, headers=headers)
+        return Resp()
+
+    monkeypatch.setenv("GITHUB_TOKEN", "wf-token-not-real")
+    monkeypatch.setenv("GITHUB_REPOSITORY", "RezaJafari01/Crypto-Agent")
+    monkeypatch.setenv("GITHUB_REF_NAME", "main")
+    monkeypatch.setattr(cli.requests, "post", fake_post)
+
+    assert cli._dispatch_poll() == ""
+    assert seen["url"].endswith("/actions/workflows/monitor-alerts.yml/dispatches")
+    assert seen["json"] == {"ref": "main"}
+    assert seen["headers"]["Authorization"] == "Bearer wf-token-not-real"
+
+    seen.clear()
+    class Bad(Resp):
+        status_code = 503
+
+    monkeypatch.setattr(cli.requests, "post", lambda *a, **k: Bad())
+    assert cli._dispatch_poll() == "GitHub answered HTTP 503"
+    monkeypatch.delenv("GITHUB_TOKEN")
+    assert "not set" in cli._dispatch_poll()

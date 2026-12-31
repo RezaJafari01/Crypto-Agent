@@ -71,6 +71,7 @@ def config_file(tmp_path, monkeypatch):
     monkeypatch.delenv("MONITOR_WALLET_ADDRESS", raising=False)
     monkeypatch.delenv("MONITOR_LP_TOKEN_IDS", raising=False)
     monkeypatch.delenv("MONITOR_WALLET_EVENTS_RPC_URL", raising=False)
+    monkeypatch.delenv("MONITOR_LP_STREAM_URLS", raising=False)
     path = tmp_path / "config.yaml"
     path.write_text(CONFIG, encoding="utf-8")
     return path
@@ -295,3 +296,41 @@ def test_an_address_still_in_the_file_still_works(tmp_path, monkeypatch):
 
     assert cfg.wallet.address == ADDRESS
     assert cfg.wallet.configured is True
+
+
+# ------------------------------------------------------- websocket fast lane
+def test_a_nodereal_https_url_yields_its_websocket_twin_first(config_file, monkeypatch):
+    from monitor.config import derived_stream_url
+
+    key = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4"
+    events = f"https://bsc-mainnet.nodereal.io/v1/{key}"
+    assert derived_stream_url(events) == f"wss://bsc-mainnet.nodereal.io/ws/v1/{key}"
+    assert derived_stream_url("https://bsc.publicnode.com") == ""
+    assert derived_stream_url(f"https://bsc-mainnet.nodereal.io/v1/{key}?x=1") == ""
+    assert derived_stream_url(f"http://bsc-mainnet.nodereal.io/v1/{key}") == ""
+
+    monkeypatch.setenv("MONITOR_WALLET_ADDRESS", ADDRESS)
+    monkeypatch.setenv("MONITOR_LP_TOKEN_IDS", ",".join(str(i) for i in IDS))
+    monkeypatch.setenv("MONITOR_WALLET_EVENTS_RPC_URL", events)
+    cfg = load_config(config_file)
+
+    assert cfg.lp_stream.urls[0] == f"wss://bsc-mainnet.nodereal.io/ws/v1/{key}"
+    assert "wss://bsc.drpc.org" in cfg.lp_stream.urls
+
+
+def test_an_env_override_names_keyed_stream_urls_without_echoing_them(
+    config_file, monkeypatch, capsys
+):
+    monkeypatch.setenv("MONITOR_WALLET_ADDRESS", ADDRESS)
+    monkeypatch.setenv("MONITOR_LP_TOKEN_IDS", ",".join(str(i) for i in IDS))
+    first = "wss://bsc-mainnet.nodereal.io/ws/v1/secret-key-value"
+    monkeypatch.setenv("MONITOR_LP_STREAM_URLS", f"{first}, wss://second.example/ws/key99")
+    cfg = load_config(config_file)
+    assert cfg.lp_stream.urls[:2] == [first, "wss://second.example/ws/key99"]
+
+    monkeypatch.setenv("MONITOR_LP_STREAM_URLS", "https://user:pass@example.test/key")
+    with pytest.raises(ConfigError) as exc:
+        load_config(config_file)
+    assert "MONITOR_LP_STREAM_URLS" in str(exc.value)
+    assert "key" not in str(exc.value) or "secret-key-value" not in str(exc.value)
+    assert "pass" not in str(exc.value)

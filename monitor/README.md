@@ -12,6 +12,7 @@ All commands below run from this directory.
     bin/monitor once        # one poll: fetch, evaluate, alert, store a snapshot
     bin/monitor status      # last success per source, current values, rules armed
     bin/monitor digest      # today's summary, held alerts and the weekly sections
+    bin/monitor report      # score the 7-day dry-run criteria from the state database
     bin/schedule start      # the 15-minute runner (start|stop|restart|status|rotate)
 
 `bin/schedule start` builds `.venv` from `requirements.txt` when it is missing or
@@ -30,15 +31,18 @@ program still never asks for a seed phrase or a private key.
 ## Schedule (Cloudflare Worker cron)
 
 GitHub's `schedule` trigger drops and delays runs on this repository, so the
-clock is a Cloudflare Worker in `cron-worker/`. It has two cron triggers (UTC):
+clock is a Cloudflare Worker in `cron-worker/`. It has four cron triggers (UTC):
 
 * `17 * * * *` dispatches `monitor-alerts.yml` (`monitor once`).
 * `7 * * * *` dispatches `monitor-digest.yml` (`monitor digest --if-due`).
 * `23 5 * * *` dispatches `monitor-live-check.yml` once a day.
+* `5 */5 * * *` dispatches `monitor-stream.yml`, the swap fast lane.
 
-All three workflows keep `workflow_dispatch`. None of them has a `schedule`
-trigger, so only the Worker starts them. All three still hold the Telegram and
-wallet secrets.
+Every workflow keeps `workflow_dispatch`, and none has a `schedule` trigger, so
+only the Worker starts them on a clock. The poll, digest and live check hold the
+Telegram and wallet secrets. The stream holds the wallet secrets and the
+optional RPC and websocket URL secrets, and it never sends a Telegram message
+itself.
 
 The Worker needs one required secret, `GITHUB_TOKEN`: a fine-grained personal
 access token for `RezaJafari01/Crypto-Agent` with "Actions: read and write", so
@@ -63,7 +67,10 @@ for each (one-hour period and 15-minute grace works for the two hourly jobs; one
 per day for the live check). The Worker pings the matching URL after each
 successful dispatch and its `/fail` URL after a failed one. `WORKER_HEARTBEAT_URL`
 is still accepted as a fallback, but one shared URL gets two pings an hour and
-can hide one cron trigger stopping behind the other one succeeding.
+can hide one cron trigger stopping behind the other one succeeding. The stream
+has only its own `WORKER_HEARTBEAT_URL_STREAM`; the Worker does not fall back to
+the shared `WORKER_HEARTBEAT_URL` for it, because a stream ping must not cover
+for a stopped alert poll.
 
 Keep these separate from the repository's `HEARTBEAT_URL` check for the poll and
 `DIGEST_HEARTBEAT_URL` check for the digest: the Worker pings after dispatch,
@@ -79,6 +86,7 @@ Add secrets in the Cloudflare dashboard under Workers & Pages →
     npx wrangler secret put WORKER_HEARTBEAT_URL_ALERTS
     npx wrangler secret put WORKER_HEARTBEAT_URL_DIGEST
     npx wrangler secret put WORKER_HEARTBEAT_URL_LIVE
+    npx wrangler secret put WORKER_HEARTBEAT_URL_STREAM
 
 ### Deploy order
 
@@ -98,6 +106,13 @@ trigger for `monitor-live-check.yml`.
 5. If the Worker is rolled back or its live-check trigger is removed, put the
    `schedule` block back.
 
+The Worker also owns the stream's `5 */5 * * *` trigger and the `/state`
+route that backs up the state database in Workers KV. The namespace
+`crypto-monitor-state` is already created in the account, and `wrangler.toml`
+holds its id as the `STATE` binding. Deploy the Worker before the workflows
+that call the new route and the stream workflow reach `main`, so the first
+dispatch finds its workflow and the backup route exists.
+
 The live check is read-only and slow, and no poll or digest depends on it. Its
 workflow sends a Telegram message when the check fails. Worker tests run from
 the repo root with `node --test cron-worker/test.mjs`.
@@ -108,6 +123,49 @@ workflow-to-Telegram route by hand, dispatch `monitor-alerts.yml` with the
 `test_alert` input set to true: the poll runs, then `monitor test-alert` sends
 one `[TEST]` message. Scheduled dispatches from the Worker never set this
 input.
+
+## Fast lane for swaps
+
+The poll reads a tick once an hour; a pool emits a Swap event on every trade, so
+the price can move further inside one poll interval than the whole 5% warning
+window. `monitor watch` holds one websocket subscription to each pool's Swap
+event and runs the range checks on the tick each swap carries. It can run in
+two ways:
+
+* `bin/monitor watch` on an always-on machine sends its own alerts right away.
+* `monitor-stream.yml` in GitHub Actions runs
+  `monitor watch --trigger --for 20700` (5 hours 45 minutes, job timeout 350
+  minutes) and never sends an alert itself.
+
+The Worker's `5 */5 * * *` trigger starts the stream workflow. A concurrency
+group named `monitor-stream` keeps one run at a time: the next queued dispatch
+starts when the current run stops itself after 5 hours 45 minutes, inside
+GitHub's six-hour job limit. With `--trigger`, a swap that moves a position into
+a different in-range or edge-window state wakes the alert poll by dispatching
+`monitor-alerts.yml` through the GitHub REST API. That call uses the workflow's
+own `GITHUB_TOKEN` with `permissions: actions: write`. At most one wake-up goes
+out per 300 seconds, and a quiet socket is checked every 30 seconds. The stream
+writes no database and sends no alert, so the poll stays the only alert path:
+one crossing is not announced twice, and every cooldown lives in the same
+database. A dead socket costs alert delay, not coverage: the hourly poll still
+reads the position and its own range rules still speak.
+
+`--trigger` reads `GITHUB_TOKEN`, `GITHUB_REPOSITORY` and `GITHUB_REF_NAME` from
+the environment; the workflow supplies all three. Websocket URLs come from
+`lp_stream.urls` in `config.yaml`. If `MONITOR_LP_STREAM_URLS` is set (a
+comma-separated secret), those URLs go in front of the config list. If it is
+unset and `MONITOR_WALLET_EVENTS_RPC_URL` is a NodeReal https endpoint of the
+form `https://<net>.nodereal.io/v1/<key>`, its websocket twin
+`wss://<net>.nodereal.io/ws/v1/<key>` is tried first; that pair is NodeReal's
+published format, and no other provider's URL is rewritten. The program prints
+URLs only as scheme and host, so a key in a path never reaches a log or an
+error message.
+
+The free endpoints in `config.yaml` are not dependable: dRPC refused a
+subscription with a rate-limit message after one live delivery, and publicnode
+accepted a subscription and never sent a frame. Whether the free NodeReal plan
+serves websockets here is not yet tested with the real key. A paid or keyed
+websocket URL in `MONITOR_LP_STREAM_URLS` avoids both.
 
 ## Alerts
 
@@ -144,6 +202,29 @@ poll intervals is also reported as a state gap. A first-ever run looks the
 same as a missed restore on that one run. A run that leaves an empty database
 does not save it to the cache, so the last good database stays the newest
 entry.
+
+The cache is not the only copy. Every poll and digest also uploads the database
+to Workers KV through the Worker's `/state` route, and a run whose cache
+restore finds no file downloads the last upload from the same route before it
+starts. The upload is best effort: a failure prints a warning on the run page
+and does not fail the job, because the cache still holds the state and the
+heartbeat reports the run. An upload above 10 MB is refused. A database with no
+rows is still dropped before the upload step, so an empty state never replaces
+a good backup. The cache stays primary; the KV copy only answers a cache miss.
+No new repository secret is needed: each job proves who it is with a
+short-lived GitHub OpenID Connect token (`id-token: write`, audience
+`crypto-monitor-state`). The Worker checks the token's signature against
+GitHub's public keys, and accepts only this repository on the `main` branch.
+
+### When the monitor itself is degraded
+
+Rule `monitor_degraded` speaks when more than half of a run's applicable
+sources fail (failed sources times two is greater than the total). It sends one
+critical alert per degraded episode. The episode ends on the first healthy run
+after that alert, which stores a `sources_recovered_at` marker under `poll`; the
+next degraded stretch then speaks once again. A run that reports no source
+health does not fire it. It appears in `monitor status` and the armed-rule list
+like any other rule.
 
 ## The digest
 
@@ -219,6 +300,16 @@ transaction was yours.
 * an approval on a position NFT, or an operator approval for every position NFT
 (`ApprovalForAll`). These are critical alerts, as are unlimited token approvals
 and ownership changes; a bounded token approval stays digest tier.
+* a transfer of a token listed in `tokens`, in either direction. One
+  `eth_getLogs` query asks for transfers out of the wallet and one for transfers
+  in, for each tracked token contract. An outgoing transfer worth at least
+  `thresholds.wallet_transfer_min_usd` (default 1 USD) is a critical alert
+  (rule `wallet_token_transfer`); an incoming transfer stays digest tier; a
+  transfer below the dollar line is dust and stays quiet. The message names the
+  token, amount, sender, recipient and transaction. It also says plainly that
+  the program cannot tell whether you signed the transfer. An outgoing transfer
+  of a symbol holds back that run's `wallet_balance_drop` for the same symbol,
+  so one movement is not reported twice.
 
 The default `bsc-dataseed` endpoint refuses `eth_getLogs` outright, which is why
 this block names its own RPC. Public endpoints also refuse a network-wide scan,
@@ -249,10 +340,11 @@ more chances).
 `eth_getLogs` query, not a limit on how much is read. A longer gap is caught up
 in consecutive chunks of that size, and the boundary is stored after each
 chunk, so a long outage is read rather than clamped away. One poll reads at most
-10 chunks, or 100,000 blocks at this lookback. Each chunk sends one `eth_getLogs`
-request per watched token contract and per position id — 11 requests with the
-current config — so one poll sends at most 110 log requests instead of the 330 a
-30-chunk cap allowed. At about 0.45 s per block that is roughly 12 hours of
+10 chunks, or 100,000 blocks at this lookback. Each chunk sends three
+`eth_getLogs` requests per tracked token contract (approvals, transfers out,
+transfers in), two for position approvals, and one per position id — 27
+requests with the current config — so one poll sends at most 270 log requests
+instead of the 810 a 30-chunk cap allowed. At about 0.45 s per block that is roughly 12 hours of
 chain per poll, so a day's backlog catches up in about two hourly polls and a
 week's in about 15. If the backlog is larger, the blocks left are counted as
 pending, named in
@@ -402,6 +494,59 @@ TERM goes unreported — nothing can ping from there — and that case falls bac
 what the check was built for: no ping at all, red once period plus grace is up.
 Whatever the run had written before the kill stays in the log; nothing is
 resumed, the next run reads everything again.
+
+## Acceptance report (7-day dry run)
+
+    bin/monitor report                          # the 7 days ending now
+    bin/monitor report --days 7 --end 2026-12-20
+
+Spec section 5.10 asks for a 7-day dry run with five things shown. This command
+scores all five from the stored database and prints the evidence for each. It
+reads only `monitor/data/monitor.db`; it sends nothing and fetches nothing. It
+exits 0 when every criterion passes and 1 when one misses (a short history
+fails coverage, which is the point).
+
+1. Observed coverage: an hour counts when a fetched reading lands in it and
+   sits no more than one poll interval plus 10 minutes after the previous
+   reading. The 10 minutes lets normal GitHub scheduler jitter pass. The floor
+   is 140 of 168 hours for a 7-day window. Bookkeeping rows such as
+   `last_run`, `scan_block` and band edges do not count as readings.
+2. Gap ledger: every unobserved stretch longer than one hour is listed with its
+   start, end and length. This criterion prints `ATTEST`, not `PASS`. The
+   database stores no cause for a gap, so each cause is an inference from poll
+   `last_run` markers only: "no poll ran" when no marker sits inside the gap, or
+   "poll ran N times but no source returned data" when one does. It cannot tell
+   host archived, endpoint dead, read throttled or process stopped by hand
+   apart, and it does not fail on an unidentified cause. The poll now appends
+   its `last_run` marker every run, so the inference works for gaps after that
+   change. Gaps before it show "no poll ran", because the old marker kept one
+   row.
+3. No invented continuity: this criterion prints `ATTEST`, not `PASS`. It is an
+   attestation only, not a machine check. Sent digest and handover texts are not
+   stored, so the report cannot verify them. It states plainly that this report
+   gives the observed hours itself and does not call a short window fully
+   covered.
+4. Rules accounted for: every rule in `rules.py` appears. A rule that fired
+   shows its alert count, delivered count and failed count. A rule that stayed
+   silent shows its condition and the closest the stored rows came to it, for
+   example the largest depeg deviation, the largest 24h portfolio move, the
+   current balance failure count or the closest distance to an LP band edge.
+   Some evidence cannot be rebuilt from stored rows, and the report says so:
+   paired pool tick and spot quotes, per-run source health, and weekly venue
+   comparisons. The criterion fails when a rule fired and no alert for it was
+   delivered in the window.
+5. Read-only proof: the source tree and `requirements.txt` are scanned for
+   signing and key libraries, and both lists are printed. The report states
+   that this check does not inspect stored rows or log files.
+
+The monitor now stores each position's band edges (`tick_lower`, `tick_upper`)
+on every read, so future reports can give the closest distance to an edge.
+Reads stored before this change have no band edges, and the report says that
+instead of guessing.
+
+Run the report where the database is: on the machine that holds it, or after
+copying the newest database from the Actions cache or the KV backup. It is not
+a scheduled job and sends no Telegram message.
 
 ## Tests
 
