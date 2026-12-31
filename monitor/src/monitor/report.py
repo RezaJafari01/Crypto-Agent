@@ -68,6 +68,16 @@ NON_READING_SOURCES = frozenset({"poll", "digest"})
 
 # Every rule the monitor can raise, with what it watches. A rule appears in the
 # report whether or not it fired: a silence has to be accounted for too.
+# Phrases a stored digest must not use for a stretch that was not fully
+# observed. Matched case-insensitively against the sent digest text.
+OVERCLAIM_PHRASES = (
+    "fully covered",
+    "full week",
+    "week of data",
+    "complete week",
+    "every hour observed",
+)
+
 RULE_CONDITIONS: list[tuple[str, str]] = [
     (RULE_DEPEG, "a stablecoin moves 0.5% off $1.00 (warn) or 2% (critical)"),
     (RULE_PORTFOLIO, "portfolio total moves 10% in 24h"),
@@ -226,37 +236,69 @@ def gap_ledger_criterion(
     therefore prints ATTEST, not PASS, and never fails on an unidentified
     cause.
     """
-    runs = _missing_runs(observed, total_hours)
+    missing = _missing_runs(observed, total_hours)
+    first_recorded = store.first_run()
     listed: list[str] = []
     short = 0
-    for first, last in runs:
+    for first, last in missing:
         hours = last - first
         if hours <= 1:
             short += 1
             continue
         gap_start = start + timedelta(hours=first)
         gap_end = start + timedelta(hours=last)
-        poll_runs = store.conn.execute(
-            "SELECT COUNT(*) AS n FROM snapshots WHERE source='poll' AND key='last_run'"
-            " AND time>=? AND time<?",
-            (iso(gap_start), iso(gap_end)),
-        ).fetchone()["n"]
-        if poll_runs:
-            cause = (
-                f"inferred cause: poll ran {poll_runs} time(s) inside the gap but"
-                " no source returned data"
+        gap_runs = store.runs_between(iso(gap_start), iso(gap_end))
+        if gap_runs:
+            failed = sorted(
+                {
+                    name.strip()
+                    for row in gap_runs
+                    for name in (row["failed_sources"] or "").split(",")
+                    if name.strip()
+                }
             )
+            if failed:
+                cause = (
+                    f"recorded: poll ran {len(gap_runs)} time(s) inside the gap;"
+                    f" failed sources: {', '.join(failed)}"
+                )
+            else:
+                cause = (
+                    f"recorded: poll ran {len(gap_runs)} time(s) inside the gap and"
+                    " recorded no failed source, yet no reading landed"
+                )
+            unfinished = sum(1 for row in gap_runs if row["finished_at"] is None)
+            if unfinished:
+                cause += f"; {unfinished} run(s) did not finish"
+        elif first_recorded is None or iso(gap_start) < first_recorded:
+            # The gap (or part of it) predates the runs table: fall back to the
+            # old inference from poll last_run markers and say so.
+            poll_runs = store.conn.execute(
+                "SELECT COUNT(*) AS n FROM snapshots WHERE source='poll' AND key='last_run'"
+                " AND time>=? AND time<?",
+                (iso(gap_start), iso(gap_end)),
+            ).fetchone()["n"]
+            if poll_runs:
+                cause = (
+                    f"inferred cause: poll ran {poll_runs} time(s) inside the gap but"
+                    " no source returned data"
+                )
+            else:
+                cause = "inferred cause: no poll ran inside the gap"
         else:
-            cause = "inferred cause: no poll ran inside the gap"
+            cause = (
+                "no poll ran inside the gap (the runs table records none; host"
+                " archived, scheduler stopped and stopped by hand look the same here)"
+            )
         listed.append(
             f"{iso(gap_start)} to {iso(gap_end)}: {hours:.1f}h — {cause}"
         )
     lines = [
-        "ATTESTATION ONLY — not machine-checked: the database stores no cause"
-        " for a gap",
-        "the cause lines below are inferred from poll last_run markers, not"
-        " recorded causes; host archived, endpoint dead, read throttled and"
-        " process stopped by hand cannot be told apart",
+        "ATTESTATION ONLY — not a pass/fail machine check: runs table rows record"
+        " poll starts, finishes and failed sources; gaps before the runs table"
+        " still infer their cause from poll last_run markers",
+        "host archived, scheduler stopped and process stopped by hand cannot be"
+        " told apart from inside the database; the listed causes never guess",
     ]
     if listed:
         lines.extend(listed)
@@ -267,21 +309,54 @@ def gap_ledger_criterion(
     return Criterion("Gap ledger", True, lines, attestation=True)
 
 
-def continuity_criterion(observed: int, total_hours: int, floor: int) -> Criterion:
-    """State plainly that sent digest and handover texts cannot be verified.
+def continuity_criterion(
+    store: Store,
+    start: datetime,
+    end: datetime,
+    observed: int,
+    total_hours: int,
+    floor: int,
+) -> Criterion:
+    """Check stored digest texts and state the report's own observed hours.
 
-    The spec asks that any text covering the window states how many hours it
-    observed. Those sent texts are not stored in the database, so this report
-    cannot check them. It prints ATTEST, not PASS, and says what it can show:
-    this report's own count of observed hours.
+    Digest texts sent from this version on are stored in the digests table, so
+    the report can look for a coverage claim the stored readings do not
+    support. Digest texts sent before that and handover texts were never
+    stored, so the criterion still prints ATTEST, not PASS, and says what is
+    checked.
     """
-    lines = [
-        "ATTESTATION ONLY — not machine-checked: sent digest and handover texts"
-        " are not stored, so this report cannot verify them",
-        f"this report itself states {observed} of {total_hours} hours observed"
-        f" (floor {floor}) and does not call a short window fully covered",
-    ]
-    return Criterion("No invented continuity", True, lines, attestation=True)
+    digests = store.digests_between(iso(start), iso(end))
+    overclaims: list[str] = []
+    for row in digests:
+        lowered = str(row["body"]).lower()
+        for phrase in OVERCLAIM_PHRASES:
+            if phrase in lowered:
+                overclaims.append(f"{row['sent_at']} says \"{phrase}\"")
+    lines: list[str] = []
+    if overclaims:
+        lines.append(
+            "FAIL: a stored digest makes a coverage claim the readings do not"
+            " support: " + "; ".join(overclaims)
+        )
+    elif digests:
+        lines.append(
+            f"{len(digests)} sent digest text(s) in the window are stored;"
+            " none describes the window as fully covered or a full week"
+        )
+    else:
+        lines.append(
+            "no sent digest text is stored for the window (digest texts are"
+            " stored from this version on, so older windows stay unverifiable)"
+        )
+    lines.extend(
+        [
+            f"this report itself states {observed} of {total_hours} hours observed"
+            f" (floor {floor}) and does not call a short window fully covered",
+            "older digest texts and handover texts outside the database are not"
+            " checked",
+        ]
+    )
+    return Criterion("No invented continuity", not overclaims, lines, attestation=True)
 
 
 # --------------------------------------------------------------- rules
@@ -548,7 +623,22 @@ def _closest(rule: str, cfg: Config, store: Store, start: datetime, end: datetim
         return f"largest poll-to-poll drop {best * 100:.1f}% over {pairs} pair(s)"
 
     if rule == RULE_DEGRADED:
-        return "per-run source health is not stored historically"
+        recorded = store.runs_between(iso(start), iso(end))
+        if not recorded:
+            return "no recorded run in the window"
+        worst = max(
+            len(
+                [
+                    name
+                    for name in (row["failed_sources"] or "").split(",")
+                    if name.strip()
+                ]
+            )
+            for row in recorded
+        )
+        if worst:
+            return f"{len(recorded)} recorded run(s); most failed sources in one run: {worst}"
+        return f"{len(recorded)} recorded run(s), none with a failed source"
 
     return "no stored metric for this rule"
 
@@ -639,7 +729,9 @@ def build_report(
 
     coverage, observed = coverage_criterion(store, start_at, end_at, days)
     gaps = gap_ledger_criterion(store, start_at, end_at, observed, total_hours)
-    continuity = continuity_criterion(len(observed), total_hours, floor)
+    continuity = continuity_criterion(
+        store, start_at, end_at, len(observed), total_hours, floor
+    )
     rules = rules_criterion(cfg, store, start_at, end_at)
     readable = read_only_criterion(package_dir or Path(__file__).resolve().parent)
     criteria = [coverage, gaps, continuity, rules, readable]

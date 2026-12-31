@@ -24,6 +24,8 @@ from pathlib import Path
 
 MAX_STATE_BYTES = 10 * 1024 * 1024
 TIMEOUT_SECONDS = 60
+# Tables a backup must already have. Newer tables (runs, digests) are created
+# by Store on the next open, so a backup made before them still restores.
 TABLES = ("snapshots", "fetch_status", "alerts", "sends", "rule_state")
 
 

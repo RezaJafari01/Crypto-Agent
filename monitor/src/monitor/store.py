@@ -53,7 +53,28 @@ CREATE TABLE IF NOT EXISTS rule_state (
     counter    INTEGER NOT NULL DEFAULT 0
 );
 
+-- One row per poll run. A run writes the row before its first read and
+-- finishes it with the sources that failed, so a gap in the readings can name
+-- a recorded cause instead of only an inference.
+CREATE TABLE IF NOT EXISTS runs (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    started_at     TEXT NOT NULL,
+    finished_at    TEXT,
+    ok             INTEGER NOT NULL DEFAULT 0,
+    failed_sources TEXT NOT NULL DEFAULT ''
+);
+
+-- The full text of each digest Telegram accepted, so the report can check
+-- what was actually sent for a coverage claim the readings do not support.
+CREATE TABLE IF NOT EXISTS digests (
+    id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    sent_at TEXT NOT NULL,
+    body    TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_snapshots_key_time ON snapshots (key, time);
+CREATE INDEX IF NOT EXISTS idx_runs_started ON runs (started_at);
+CREATE INDEX IF NOT EXISTS idx_digests_sent ON digests (sent_at);
 CREATE INDEX IF NOT EXISTS idx_snapshots_time ON snapshots (time);
 CREATE INDEX IF NOT EXISTS idx_alerts_time ON alerts (time);
 CREATE INDEX IF NOT EXISTS idx_alerts_fingerprint ON alerts (fingerprint);
@@ -393,6 +414,59 @@ class Store:
 
     def rule_states(self) -> list[sqlite3.Row]:
         return list(self.conn.execute("SELECT * FROM rule_state ORDER BY rule"))
+
+    # -- runs and digests --------------------------------------------------
+    def start_run(self, started_at: str | None = None) -> int:
+        """Record that a poll started; returns the run id for finish_run."""
+        cur = self.conn.execute(
+            "INSERT INTO runs (started_at) VALUES (?)",
+            (started_at or utc_now(),),
+        )
+        self.conn.commit()
+        return int(cur.lastrowid)
+
+    def finish_run(self, run_id: int, failed_sources: list[str]) -> None:
+        """Close a run row with the sources that came back unavailable."""
+        self.conn.execute(
+            "UPDATE runs SET finished_at=?, ok=?, failed_sources=? WHERE id=?",
+            (
+                utc_now(),
+                0 if failed_sources else 1,
+                ", ".join(failed_sources),
+                run_id,
+            ),
+        )
+        self.conn.commit()
+
+    def runs_between(self, start: str, end: str) -> list[sqlite3.Row]:
+        return list(
+            self.conn.execute(
+                "SELECT * FROM runs WHERE started_at>=? AND started_at<?"
+                " ORDER BY started_at, id",
+                (start, end),
+            )
+        )
+
+    def first_run(self) -> str | None:
+        row = self.conn.execute("SELECT MIN(started_at) FROM runs").fetchone()
+        return row[0] if row else None
+
+    def record_digest(self, body: str) -> None:
+        """Store the text of a digest Telegram accepted."""
+        self.conn.execute(
+            "INSERT INTO digests (sent_at, body) VALUES (?, ?)",
+            (utc_now(), body),
+        )
+        self.conn.commit()
+
+    def digests_between(self, start: str, end: str) -> list[sqlite3.Row]:
+        return list(
+            self.conn.execute(
+                "SELECT sent_at, body FROM digests WHERE sent_at>=? AND sent_at<=?"
+                " ORDER BY sent_at, id",
+                (start, end),
+            )
+        )
 
     # -- retention --------------------------------------------------------
     def prune_snapshots(self, now: datetime | None = None) -> int:
