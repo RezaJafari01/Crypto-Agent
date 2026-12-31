@@ -515,6 +515,11 @@ def cmd_once(cfg: Config) -> int:
         # and delivered. A crash before here re-reads the range next poll, so
         # an approval cannot be lost between reading and alerting.
         _commit_wallet_scan(store, wallet_scanned_to)
+        # Keep the database small enough for the Worker's 10 MB backup limit:
+        # hourly rows for recent days, one row a day after that, nothing older.
+        pruned = store.prune_snapshots()
+        if pruned:
+            print(f"state       rolled up or dropped {pruned} old snapshot row(s)")
 
         print(f"rules       {len(events)} event(s)")
         for event, delivery, note in results:

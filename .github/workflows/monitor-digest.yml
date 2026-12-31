@@ -125,7 +125,8 @@ jobs:
       # and a restore failure in this run skips the upload, so a fresh or corrupt
       # database cannot replace the last good backup. Warnings do not fail the
       # job: the Actions cache still holds the state, and the heartbeat reports
-      # the run itself.
+      # the run itself. The one exception is a database over 10 MB: the step
+      # fails on purpose so a backup that stopped working cannot stay silent.
       - name: Back up the state database
         if: always() && steps.validate_state.outcome == 'success' && steps.restore_state.outputs.failed != 'true' && hashFiles('monitor/data/monitor.db') != ''
         working-directory: .

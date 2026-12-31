@@ -54,6 +54,7 @@ CREATE TABLE IF NOT EXISTS rule_state (
 );
 
 CREATE INDEX IF NOT EXISTS idx_snapshots_key_time ON snapshots (key, time);
+CREATE INDEX IF NOT EXISTS idx_snapshots_time ON snapshots (time);
 CREATE INDEX IF NOT EXISTS idx_alerts_time ON alerts (time);
 CREATE INDEX IF NOT EXISTS idx_alerts_fingerprint ON alerts (fingerprint);
 CREATE INDEX IF NOT EXISTS idx_sends_at ON sends (at);
@@ -66,6 +67,16 @@ CREATE INDEX IF NOT EXISTS idx_sends_at ON sends (at);
 # later step never takes its number. Names, not functions: the guard test stubs
 # one to watch whether it ran.
 MIGRATION_STEPS = ("_migrate_pool_less_positions",)
+
+# How much snapshot history the database keeps. Full hourly rows stay for
+# HOURLY_DAYS days; older rows are rolled up to the last row of each day per
+# source and key for DAILY_DAYS days, then dropped. The rules read at most 30
+# days of history (yield averages, T-bill streak, 7-day medians) and the
+# 7-day report reads hourly rows, so no rule needs hourly detail older than
+# this. Without a cap the table grows about 1,500 rows (0.3 MB) a day, and
+# the Worker's 10 MB backup limit would refuse the upload within weeks.
+HOURLY_DAYS = 14
+DAILY_DAYS = 180
 
 
 def utc_now() -> str:
@@ -382,6 +393,43 @@ class Store:
 
     def rule_states(self) -> list[sqlite3.Row]:
         return list(self.conn.execute("SELECT * FROM rule_state ORDER BY rule"))
+
+    # -- retention --------------------------------------------------------
+    def prune_snapshots(self, now: datetime | None = None) -> int:
+        """Roll old snapshots up to one row a day, then drop them.
+
+        Recent rows keep their hourly resolution. Rows between HOURLY_DAYS
+        and DAILY_DAYS old keep one row per source, key and day: the last one
+        written that day, which stands for the day's closing value. Older rows
+        go. Returns the number of rows removed. The file is compacted with
+        VACUUM when anything was removed, so the backup shrinks with the
+        table instead of keeping free pages.
+        """
+        now = now or datetime.now(timezone.utc)
+        hourly = iso(now - timedelta(days=HOURLY_DAYS))
+        daily = iso(now - timedelta(days=DAILY_DAYS))
+        rolled = (
+            self.conn.execute(
+                "DELETE FROM snapshots WHERE time < ? AND time >= ?"
+                " AND id NOT IN ("
+                "   SELECT MAX(id) FROM snapshots"
+                "   WHERE time < ? AND time >= ?"
+                "   GROUP BY source, key, substr(time, 1, 10)"
+                " )",
+                (hourly, daily, hourly, daily),
+            ).rowcount
+            or 0
+        )
+        dropped = (
+            self.conn.execute(
+                "DELETE FROM snapshots WHERE time < ?", (daily,)
+            ).rowcount
+            or 0
+        )
+        self.conn.commit()
+        if rolled or dropped:
+            self.conn.execute("VACUUM")
+        return rolled + dropped
 
     def close(self) -> None:
         self.conn.close()

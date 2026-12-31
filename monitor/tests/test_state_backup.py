@@ -129,11 +129,26 @@ def test_upload_validates_then_puts_the_database(tmp_path, output, monkeypatch):
     assert calls == [(URL, "test-token", "PUT", data)]
 
 
-def test_upload_rejects_empty_corrupt_and_oversized_databases(tmp_path, monkeypatch):
+def test_upload_rejects_empty_and_corrupt_databases(tmp_path, monkeypatch):
     empty = tmp_path / "empty.db"
     empty.write_bytes(b"")
     corrupt = tmp_path / "corrupt.db"
     corrupt.write_bytes(b"not a sqlite database")
+    monkeypatch.setattr(state_backup, "_github_token", lambda: "test-token")
+    calls = []
+
+    def fake_open(*args, **kwargs):
+        calls.append(args)
+        return FakeResponse(status=204)
+
+    monkeypatch.setattr(state_backup, "_open_url", fake_open)
+    for path in (empty, corrupt):
+        state_backup.upload(path)
+
+    assert calls == []
+
+
+def test_upload_refuses_an_oversized_database_loudly(tmp_path, monkeypatch, capsys):
     valid = tmp_path / "valid.db"
     make_db(valid)
     monkeypatch.setattr(state_backup, "_github_token", lambda: "test-token")
@@ -145,9 +160,15 @@ def test_upload_rejects_empty_corrupt_and_oversized_databases(tmp_path, monkeypa
         return FakeResponse(status=204)
 
     monkeypatch.setattr(state_backup, "_open_url", fake_open)
-    for path in (empty, corrupt, valid):
-        state_backup.upload(path)
+    with pytest.raises(state_backup.BackupTooLarge):
+        state_backup.upload(valid)
+    assert calls == []
 
+    # The command fails the step with an error line, so the job turns red and
+    # its failure message reaches Telegram instead of a quiet run-page warning.
+    assert state_backup.main(["state_backup.py", "upload", str(valid)]) == 1
+    out = capsys.readouterr().out
+    assert "::error::state backup refused" in out
     assert calls == []
 
 

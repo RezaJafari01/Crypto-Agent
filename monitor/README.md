@@ -208,7 +208,16 @@ to Workers KV through the Worker's `/state` route, and a run whose cache
 restore finds no file downloads the last upload from the same route before it
 starts. The upload is best effort: a failure prints a warning on the run page
 and does not fail the job, because the cache still holds the state and the
-heartbeat reports the run. An upload above 10 MB is refused. A database with no
+heartbeat reports the run. An upload above 10 MB is refused and fails the run
+on purpose: that size will not clear by itself, and a backup that stopped
+working must not stay silent.
+
+To keep the database small, every poll rolls up old snapshots: hourly rows stay
+for 14 days, older rows keep one row per source, key and day for up to 180 days,
+and rows older than that are dropped. The file is compacted after a roll-up.
+The 7-day report fits inside the hourly window, and the older daily rows
+still cover the 30-day yield averages and the 14-day T-bill streak. A report
+over more than 14 days sees only daily rows and will score its coverage as low. A database with no
 rows is dropped before the upload step, and the backup script also rejects a
 file that is not a valid database. The cache stays primary; the KV copy only
 answers a cache miss. A restore checks the downloaded file before it replaces
