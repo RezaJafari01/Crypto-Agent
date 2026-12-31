@@ -183,3 +183,37 @@ def test_the_live_check_stays_out_of_pull_request_checks():
     # or Worker dispatch starts the job.
     assert "schedule" not in triggers
     assert "workflow_dispatch" in triggers
+
+
+def test_the_state_backup_restores_on_a_cache_miss_and_uploads_after_a_run():
+    """The cache stays primary; KV is the off-cache copy, with OIDC auth."""
+    for name in ("monitor-alerts.yml", "monitor-digest.yml"):
+        wf = workflow(name)
+        assert wf["permissions"]["id-token"] == "write", name
+        steps = next(iter(wf["jobs"].values()))["steps"]
+        restore_at = next(
+            i for i, s in enumerate(steps)
+            if s.get("name") == "Restore the state database from the backup"
+        )
+        install_at = next(
+            i for i, s in enumerate(steps)
+            if s.get("name") == "Install dependencies"
+        )
+        save_at = next(
+            i for i, s in enumerate(steps)
+            if str(s.get("uses", "")).startswith("actions/cache/save@")
+        )
+        upload_at = next(
+            i for i, s in enumerate(steps)
+            if s.get("name") == "Back up the state database"
+        )
+        assert restore_at < install_at, name
+        assert save_at < upload_at, name
+        restore, upload = steps[restore_at], steps[upload_at]
+        assert "hashFiles('monitor/data/monitor.db') == ''" in str(restore.get("if", ""))
+        assert "always()" in str(upload.get("if", ""))
+        for step in (restore, upload):
+            assert "/state" in step["env"]["STATE_BACKUP_URL"]
+            assert "ACTIONS_ID_TOKEN_REQUEST_URL" in step["run"]
+            assert "Authorization: Bearer" in step["run"]
+            assert "secrets." not in str(step), f"{name} needs no shared secret"

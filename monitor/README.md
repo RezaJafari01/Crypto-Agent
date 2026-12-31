@@ -98,6 +98,12 @@ trigger for `monitor-live-check.yml`.
 5. If the Worker is rolled back or its live-check trigger is removed, put the
    `schedule` block back.
 
+The Worker also owns the `/state` route that backs up the state database in
+Workers KV. The namespace `crypto-monitor-state` is already created in the
+account, and `wrangler.toml` holds its id as the `STATE` binding. Deploy the
+Worker before the restore and upload steps reach `main`, so the first call
+finds the route.
+
 The live check is read-only and slow, and no poll or digest depends on it. Its
 workflow sends a Telegram message when the check fails. Worker tests run from
 the repo root with `node --test cron-worker/test.mjs`.
@@ -144,6 +150,19 @@ poll intervals is also reported as a state gap. A first-ever run looks the
 same as a missed restore on that one run. A run that leaves an empty database
 does not save it to the cache, so the last good database stays the newest
 entry.
+
+The cache is not the only copy. Every poll and digest also uploads the database
+to Workers KV through the Worker's `/state` route, and a run whose cache
+restore finds no file downloads the last upload from the same route before it
+starts. The upload is best effort: a failure prints a warning on the run page
+and does not fail the job, because the cache still holds the state and the
+heartbeat reports the run. An upload above 10 MB is refused. A database with no
+rows is still dropped before the upload step, so an empty state never replaces
+a good backup. The cache stays primary; the KV copy only answers a cache miss.
+No new repository secret is needed: each job proves who it is with a
+short-lived GitHub OpenID Connect token (`id-token: write`, audience
+`crypto-monitor-state`). The Worker checks the token's signature against
+GitHub's public keys, and accepts only this repository on the `main` branch.
 
 ## The digest
 
