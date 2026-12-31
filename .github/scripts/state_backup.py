@@ -27,6 +27,10 @@ TIMEOUT_SECONDS = 60
 TABLES = ("snapshots", "fetch_status", "alerts", "sends", "rule_state")
 
 
+class BackupTooLarge(Exception):
+    """The database is over the backup limit. This will not clear by itself."""
+
+
 def _warn(message: str) -> None:
     print(f"::warning::{message}", flush=True)
 
@@ -159,19 +163,29 @@ def restore(destination: Path) -> None:
 
 
 def upload(source: Path) -> None:
-    """Upload a validated database. Best effort: every failure is a warning."""
+    """Upload a validated database.
+
+    A missing, empty or unreadable file is skipped with a warning, and a
+    network or HTTP failure is a warning too: the cache still holds the state.
+    A database over MAX_STATE_BYTES is an error instead, because the backup
+    would stop permanently while the state keeps growing; the step fails and
+    the job's failure message says so.
+    """
     source = Path(source)
+    if not source.exists():
+        _warn("state backup skipped: no database file")
+        return
+    size = source.stat().st_size
+    if size == 0:
+        _warn("state backup skipped: database is empty")
+        return
+    if size > MAX_STATE_BYTES:
+        raise BackupTooLarge(
+            f"state backup refused: database is {size} bytes, larger than the"
+            f" {MAX_STATE_BYTES} byte limit; snapshot pruning is not keeping"
+            " the database small enough"
+        )
     try:
-        if not source.exists():
-            _warn("state backup skipped: no database file")
-            return
-        size = source.stat().st_size
-        if size == 0:
-            _warn("state backup skipped: database is empty")
-            return
-        if size > MAX_STATE_BYTES:
-            _warn("state backup skipped: database is larger than 10 MB")
-            return
         problem = _validate_db(source)
         if problem:
             _warn(f"state backup skipped: {problem}")
@@ -205,7 +219,11 @@ def main(argv: list[str]) -> int:
     if argv[1] == "restore":
         restore(path)
     else:
-        upload(path)
+        try:
+            upload(path)
+        except BackupTooLarge as exc:
+            print(f"::error::{exc}", flush=True)
+            return 1
     return 0
 
 
