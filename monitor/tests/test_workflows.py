@@ -42,6 +42,12 @@ REQUIRED = {
         "MONITOR_LP_TOKEN_IDS",
         "MONITOR_WALLET_EVENTS_RPC_URL",
     ),
+    "monitor-stream.yml": (
+        "MONITOR_WALLET_ADDRESS",
+        "MONITOR_LP_TOKEN_IDS",
+        "MONITOR_WALLET_EVENTS_RPC_URL",
+        "STREAM_HEARTBEAT_URL",
+    ),
 }
 
 
@@ -250,7 +256,11 @@ def test_the_stream_lane_wakes_the_poll_and_never_alerts_itself():
     assert any("monitor watch --trigger" in cmd for cmd in runs)
     assert not any("monitor once" in cmd for cmd in runs)
     assert triggers["workflow_dispatch"]["inputs"]["seconds"]["default"] == "20700"
-    step_env = wf["jobs"]["stream"]["steps"][-1]["env"]
+    watch = next(
+        s for s in wf["jobs"]["stream"]["steps"]
+        if isinstance(s.get("run"), str) and "monitor watch --trigger" in s["run"]
+    )
+    step_env = watch["env"]
     assert step_env["STREAM_SECONDS"] == "${{ inputs.seconds }}"
     assert step_env["PYTHONUNBUFFERED"] == "1"
     assert any('--for "$STREAM_SECONDS"' in cmd for cmd in runs)
@@ -264,3 +274,31 @@ def test_the_stream_lane_wakes_the_poll_and_never_alerts_itself():
     assert "TELEGRAM_BOT_TOKEN" not in passed
     assert "TELEGRAM_CHAT_ID" not in passed
     assert workflow("monitor-stream.yml")["concurrency"]["group"] == "monitor-stream"
+
+
+def test_the_stream_run_reports_to_its_own_heartbeat_after_the_watch():
+    """A dead stream must go red even though the stream sends no Telegram message."""
+    steps = workflow("monitor-stream.yml")["jobs"]["stream"]["steps"]
+    watch_at = next(
+        i for i, s in enumerate(steps)
+        if isinstance(s.get("run"), str) and "monitor watch --trigger" in s["run"]
+    )
+    beat_at = next(
+        i for i, s in enumerate(steps)
+        if isinstance(s.get("run"), str) and "STREAM_HEARTBEAT_URL" in s["run"]
+    )
+    assert beat_at > watch_at
+    beat = steps[beat_at]
+    assert "always()" in str(beat.get("if", "")), "a failed watch must still report"
+    assert beat["env"]["STREAM_HEARTBEAT_URL"] == "${{ secrets.STREAM_HEARTBEAT_URL }}"
+    assert "/fail" in beat["run"]
+    assert "job.status" in beat["run"]
+    assert "-n \"$url\"" in beat["run"], "an unset URL must skip the ping"
+    assert "curl" in beat["run"]
+    assert "echo \"$url\"" not in beat["run"], "the ping URL must not reach the log"
+    # HEARTBEAT_URL and DIGEST_HEARTBEAT_URL belong to other jobs; the stream
+    # must not reuse them, or one stopped job would hide behind another.
+    stream_text = text("monitor-stream.yml")
+    assert "secrets.HEARTBEAT_URL" not in stream_text
+    assert "secrets.DIGEST_HEARTBEAT_URL" not in stream_text
+    assert "secrets.WORKER_HEARTBEAT_URL" not in stream_text

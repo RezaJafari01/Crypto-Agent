@@ -66,3 +66,18 @@ jobs:
           # Unbuffered so the log shows each line as it happens.
           PYTHONUNBUFFERED: "1"
         run: PYTHONPATH=src python -m monitor watch --trigger --for "$STREAM_SECONDS"
+      # Dead-man's switch for the stream, as a healthchecks.io ping. A run that
+      # ends well pings the plain URL; a failed or cancelled run pings /fail.
+      # A run that is killed by the job timeout sends nothing, so the check
+      # turns red after its period and grace. An empty secret skips the ping.
+      # The URL is never printed.
+      - name: Report the stream run to its heartbeat
+        if: always()
+        working-directory: .
+        env:
+          STREAM_HEARTBEAT_URL: ${{ secrets.STREAM_HEARTBEAT_URL }}
+        run: |
+          url="$STREAM_HEARTBEAT_URL"
+          [ -n "$url" ] || exit 0
+          if [ "${{ job.status }}" != "success" ]; then url="${url%/}/fail"; fi
+          curl -fsS --max-time 15 "$url" >/dev/null || true
