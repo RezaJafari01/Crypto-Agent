@@ -523,6 +523,31 @@ what the check was built for: no ping at all, red once period plus grace is up.
 Whatever the run had written before the kill stays in the log; nothing is
 resumed, the next run reads everything again.
 
+## Spec items not built
+
+Two items in `crypto-monitor-agent-spec.md` are dropped. No rule, log line or
+report claims them, and the acceptance report does not score them.
+
+* **Paused or upgraded pool** (section 1, LP-specific alerts: "a position that
+  can no longer be withdrawn"). No rule reads a pause or upgrade state from the
+  pool or the position manager. A rule needs a tested source for that state; a
+  wrong read would raise a false "cannot withdraw" alarm on a position that can
+  be withdrawn. What the monitor does read for each pool every poll: tick, TVL,
+  24h volume and fee APR, plus the position's range state, amounts, fees and
+  value. The rules that speak on those are `lp_range`, `pool_tvl_drop_24h`,
+  `pool_price_deviation`, `lp_fee_apr_collapse` and `lp_value_drop_24h`.
+* **AI-written line in alerts** (section 3: the AI writes the daily digest and
+  the "what it might mean" line). The AI writes the digest only, where a reply
+  with a number that is not in the snapshot is rejected and the template is
+  sent instead. Every alert message ends with a fixed sentence from `rules.py`
+  for its rule. An alert must leave as soon as its condition holds; a model
+  call would add delay, a second failure point, and a way for a number that is
+  not in the snapshot to reach a message that no check compares with it.
+
+To re-open either item, make it its own change: the paused-pool rule needs a
+verified on-chain source for that state and a test for it; an AI alert line
+needs the digest's number check applied to the alert text before send.
+
 ## Acceptance report (7-day dry run)
 
     bin/monitor report                          # the 7 days ending now
