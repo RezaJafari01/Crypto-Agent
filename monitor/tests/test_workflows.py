@@ -249,6 +249,11 @@ def test_the_stream_lane_wakes_the_poll_and_never_alerts_itself():
     runs = commands("monitor-stream.yml")
     assert any("monitor watch --trigger" in cmd for cmd in runs)
     assert not any("monitor once" in cmd for cmd in runs)
+    assert triggers["workflow_dispatch"]["inputs"]["seconds"]["default"] == "20700"
+    step_env = wf["jobs"]["stream"]["steps"][-1]["env"]
+    assert step_env["STREAM_SECONDS"] == "${{ inputs.seconds }}"
+    assert step_env["PYTHONUNBUFFERED"] == "1"
+    assert any('--for "$STREAM_SECONDS"' in cmd for cmd in runs)
     passed = env_names("monitor-stream.yml")
     for var in (
         "MONITOR_WALLET_ADDRESS",

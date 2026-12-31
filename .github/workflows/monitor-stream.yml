@@ -16,6 +16,13 @@ name: monitor stream
 # approves or sends a transaction.
 on:
   workflow_dispatch:
+    inputs:
+      # A short value (for example 60) is a smoke test. 20700 is 5h45m.
+      seconds:
+        description: "How long to watch, in seconds"
+        required: false
+        default: "20700"
+        type: string
 
 permissions:
   contents: read
@@ -55,4 +62,7 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           GITHUB_REF_NAME: ${{ github.ref_name }}
-        run: PYTHONPATH=src python -m monitor watch --trigger --for 20700
+          STREAM_SECONDS: ${{ inputs.seconds }}
+          # Unbuffered so the log shows each line as it happens.
+          PYTHONUNBUFFERED: "1"
+        run: PYTHONPATH=src python -m monitor watch --trigger --for "$STREAM_SECONDS"
