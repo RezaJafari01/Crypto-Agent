@@ -90,6 +90,7 @@ class Thresholds:
     gas_cost_share: float = 0.005      # one transaction costing this share of the amount
     lp_value_drop_24h: float = 0.25    # lp value drop in 24h not explained by fees
     wallet_balance_drop_fraction: float = 0.10  # token balance drop between polls
+    wallet_transfer_min_usd: float = 1.0  # ignore token transfers below this value
 
 
 @dataclass
@@ -339,7 +340,10 @@ def load_config(path: str | os.PathLike | None = None) -> Config:
         wallet_balance_drop_fraction=float(
             th.get("wallet_balance_drop_fraction", 0.10)
         ),
+        wallet_transfer_min_usd=float(th.get("wallet_transfer_min_usd", 1.0)),
     )
+    if thresholds.wallet_transfer_min_usd < 0:
+        raise ConfigError("thresholds.wallet_transfer_min_usd must not be negative")
     if thresholds.lp_range_margin_ticks < 0:
         raise ConfigError("thresholds.lp_range_margin_ticks must not be negative")
     if not 0 < thresholds.lp_range_warn_fraction < 0.5:

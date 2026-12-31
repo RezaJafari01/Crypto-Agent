@@ -1,11 +1,12 @@
-"""The wallet's own token approvals and the ownership of its tracked positions.
+"""The wallet's own token approvals, token transfers and position ownership.
 
-Two kinds of history, both read with eth_getLogs:
+Three kinds of history, all read with eth_getLogs:
 
 * an approval on one of the token contracts in config.yaml, where the owner is
   the wallet. Every configured contract is queried separately because public
   endpoints refuse a network-wide scan; a token outside that list is therefore
   not watched, and the module does not imply otherwise.
+* a transfer of a tracked token to or from the wallet, from the same contracts.
 * a transfer of a position token the program already reads, so a position that
   leaves the address it was last seen under is visible.
 
@@ -69,6 +70,19 @@ class PositionApproval:
     observed_at: str
 
 
+@dataclass
+class TokenTransfer:
+    symbol: str
+    direction: str           # "out" (wallet is the sender) or "in"
+    from_addr: str
+    to_addr: str
+    amount: float
+    tx: str
+    block: int
+    log_index: int
+    observed_at: str
+
+
 def _word(value: int) -> str:
     return format(value, "064x")
 
@@ -121,6 +135,44 @@ def _move(token_id: int, row: dict, observed_at: str) -> PositionMove:
     )
 
 
+def _hex(value: object, default: int = 0) -> int:
+    try:
+        return int(str(value), 16)
+    except (TypeError, ValueError):
+        return default
+
+
+def _transfer(
+    token, row: dict, direction: str, observed_at: str
+) -> TokenTransfer | None:
+    """Decode one ERC-20 Transfer log, or None when its shape is not one."""
+    topics = row.get("topics") or []
+    if len(topics) < 3:
+        return None
+    data = str(row.get("data") or "")
+    try:
+        raw = int(data, 16) if data.startswith("0x") and len(data) > 2 else 0
+    except ValueError:
+        return None
+    from_addr = _topic_address(topics[1])
+    to_addr = _topic_address(topics[2])
+    # A wallet-to-wallet transfer leaves the balance unchanged and would match
+    # both the out and the in query, so it is not a transfer leaving or entering.
+    if from_addr.lower() == to_addr.lower():
+        return None
+    return TokenTransfer(
+        symbol=token.symbol,
+        direction=direction,
+        from_addr=from_addr,
+        to_addr=to_addr,
+        amount=raw / 10 ** token.decimals,
+        tx=str(row.get("transactionHash") or ""),
+        block=_block(row),
+        log_index=_hex(row.get("logIndex")),
+        observed_at=observed_at,
+    )
+
+
 def _approved_flag(row: dict) -> bool:
     data = str(row.get("data") or "").strip()
     if data in ("", "0x"):
@@ -160,8 +212,8 @@ def scan(
     from_block: int,
     to_block: int,
     deadline: float | None = None,
-) -> tuple[list[Approval], list[PositionMove], list[PositionApproval]]:
-    """Read token approvals, position transfers and position approvals in one range.
+) -> tuple[list[Approval], list[PositionMove], list[PositionApproval], list[TokenTransfer]]:
+    """Read approvals, position transfers, position approvals and token transfers.
 
     Any contract that does not answer fails the whole scan: a partial answer
     would let the program report "no new approvals" when it simply did not ask
@@ -180,6 +232,7 @@ def scan(
     approvals: list[Approval] = []
     moves: list[PositionMove] = []
     position_approvals: list[PositionApproval] = []
+    transfers: list[TokenTransfer] = []
 
     for token in cfg.tokens:
         if not token.contract:
@@ -193,6 +246,25 @@ def scan(
             issues.append(f"{token.symbol}: {exc}")
             continue
         approvals.extend(_approval(token, row, observed_at) for row in rows)
+
+        # Transfers to and from the wallet on this same tracked contract. One
+        # query each way, because topic position says which side is the wallet.
+        for direction, topics in (
+            ("out", [TRANSFER_TOPIC, owner]),
+            ("in", [TRANSFER_TOPIC, None, owner]),
+        ):
+            try:
+                rows = _logs(
+                    url, token.contract, topics,
+                    from_block, to_block, timeout, retries, deadline,
+                )
+            except rpc.RpcError as exc:
+                issues.append(f"{token.symbol} transfers: {exc}")
+                continue
+            for row in rows:
+                decoded = _transfer(token, row, direction, observed_at)
+                if decoded is not None:
+                    transfers.append(decoded)
 
     # A single position approval on the position manager, where the wallet owns
     # the NFT. ERC-721 Approval uses the same signature topic as ERC-20 Approval,
@@ -259,4 +331,4 @@ def scan(
 
     if issues:
         raise WalletEventsError("; ".join(issues))
-    return approvals, moves, position_approvals
+    return approvals, moves, position_approvals, transfers

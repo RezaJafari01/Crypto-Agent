@@ -62,6 +62,7 @@ from .rules import (
     evaluate,
     gas_status,
     pool_price_status,
+    RULE_DEGRADED,
     wallet_events_status,
     portfolio_baseline,
     tvl_status,
@@ -291,6 +292,9 @@ def cmd_once(cfg: Config) -> int:
         # takes these: a run that could not read its own data reports failure
         # instead of pinging all well, and names what was missing.
         gaps: list[str] = [state_problem] if state_problem else []
+        # Which sources answered this run, for the degraded-monitor rule. Only
+        # sources this config actually asks for are counted.
+        sources: dict[str, bool] = {}
 
         try:
             quotes, missing = fetch_prices(cfg)
@@ -308,6 +312,7 @@ def cmd_once(cfg: Config) -> int:
         if missing:
             print(f"            no price returned for: {', '.join(sorted(missing))}")
             gaps.append("prices")
+        sources["prices"] = bool(quotes)
 
         # -- gas ------------------------------------------------------------
         # The market-context line from the spec: what one transaction costs on the
@@ -338,6 +343,7 @@ def cmd_once(cfg: Config) -> int:
             failures = store.mark_failure(GAS_SOURCE, str(exc))
             print(f"gas         unavailable as of {utc_now()} ({exc}) [{failures} in a row]")
             gaps.append("gas")
+        sources["gas"] = gas is not None
 
         # -- wallet balances ------------------------------------------------
         wallet_source = f"wallet:{cfg.wallet.label}"
@@ -370,9 +376,17 @@ def cmd_once(cfg: Config) -> int:
             failures = store.mark_failure(wallet_source, str(exc))
             print(f"balances    unavailable as of {utc_now()} ({exc}) [{failures} in a row]")
             gaps.append("balances")
+        sources["balances"] = balances_seen is not None
 
         # -- lp positions ---------------------------------------------------
         positions, lp_complete, pool_stats = _read_lp(store, cfg, quotes)
+        lp_venues = [
+            v for v in cfg.venues if str(v.get("kind", "")).lower() == "lp"
+        ]
+        if lp_venues:
+            sources["lp"] = lp_complete
+            if positions:
+                sources["pool stats"] = bool(pool_stats)
 
         # -- wallet history ------------------------------------------------
         # Approvals and position ownership, from the log range that has appeared
@@ -382,11 +396,14 @@ def cmd_once(cfg: Config) -> int:
             approvals,
             position_moves,
             position_approvals,
+            token_transfers,
             wallet_scanned,
             wallet_reason,
             wallet_skipped,
             wallet_scanned_to,
         ) = _scan_wallet_events(store, cfg, _configured_position_ids(cfg))
+        if cfg.wallet_events.enabled:
+            sources["wallet logs"] = wallet_scanned
         if not wallet_scanned and cfg.wallet_events.enabled:
             gaps.append("wallet logs")
         elif wallet_skipped:
@@ -453,6 +470,7 @@ def cmd_once(cfg: Config) -> int:
                     print(f"  unavailable {issue}")
                 if yield_issues:
                     gaps.append("yields")
+                sources["yields"] = not yield_issues
             except YieldFetchError as exc:
                 failures = store.mark_failure(YIELD_SOURCE, str(exc))
                 print(
@@ -460,6 +478,7 @@ def cmd_once(cfg: Config) -> int:
                     f" [{failures} in a row]"
                 )
                 gaps.append("yields")
+                sources["yields"] = False
 
             rate, bill_stamp = fetch_tbill(store, cfg)
             if rate is None:
@@ -469,6 +488,7 @@ def cmd_once(cfg: Config) -> int:
                 tbill = (rate, bill_stamp or "")
                 store.mark_success(f"{TB_SOURCE}:DTB3")
                 print(f"t-bill      {rate * 100:,.2f}%  ({bill_stamp})")
+            sources["t-bill"] = rate is not None
 
         events, armed = evaluate(
             cfg, store, quotes, portfolio, positions, pool_stats, yield_reads, tbill, gas,
@@ -478,6 +498,8 @@ def cmd_once(cfg: Config) -> int:
             wallet_scan=(wallet_scanned, wallet_reason),
             balances=balances_seen,
             previous_balances=previous_balances,
+            transfers=token_transfers,
+            sources=sources,
         )
 
         notifier = Notifier(cfg, store)
@@ -638,20 +660,20 @@ def _commit_wallet_scan(store: Store, scanned_to: int | None) -> None:
 
 def _scan_wallet_events(
     store: Store, cfg: Config, position_ids: list[int]
-) -> tuple[list, list, list, bool, str, int, int | None]:
-    """Read the wallet's new approvals and position changes.
+) -> tuple[list, list, list, list, bool, str, int, int | None]:
+    """Read the wallet's new approvals, position changes and token transfers.
 
-    Returns (approvals, moves, position_approvals, scanned, reason, pending,
-    scanned_to). `scanned` is False when the range was not read, so the rules
-    report disarmed instead of silent. `pending` counts blocks the per-poll
-    chunk cap left for the next poll. `scanned_to` is the last block this call
-    read, when any; the caller stores it as the new boundary only after the
-    events are delivered.
+    Returns (approvals, moves, position_approvals, transfers, scanned, reason,
+    pending, scanned_to). `scanned` is False when the range was not read, so
+    the rules report disarmed instead of silent. `pending` counts blocks the
+    per-poll chunk cap left for the next poll. `scanned_to` is the last block
+    this call read, when any; the caller stores it as the new boundary only
+    after the events are delivered.
     """
     settings = cfg.wallet_events
     if not settings.enabled:
         print("wallet logs wallet_events is disabled in config.yaml")
-        return [], [], [], False, "wallet_events is disabled in config.yaml", 0, None
+        return [], [], [], [], False, "wallet_events is disabled in config.yaml", 0, None
 
     token_ids = position_ids
     try:
@@ -659,7 +681,7 @@ def _scan_wallet_events(
     except Exception as exc:  # noqa: BLE001 - any failure here is an unread range
         failures = store.mark_failure(WALLET_EVENTS_SOURCE, str(exc))
         print(f"wallet logs unavailable as of {utc_now()} ({exc}) [{failures} in a row]")
-        return [], [], [], False, str(exc), 0, None
+        return [], [], [], [], False, str(exc), 0, None
 
     # Stop short of the head so the range is valid on whichever node answers the
     # log query, not only on the one that reported the head.
@@ -679,13 +701,13 @@ def _scan_wallet_events(
             f" ({len([t for t in cfg.tokens if t.contract])} token contract(s),"
             f" {len(token_ids)} position(s))"
         )
-        return [], [], [], True, "", 0, None
+        return [], [], [], [], True, "", 0, None
 
     first = int(previous["value"]) + 1
     if first > to_block:
         store.mark_success(WALLET_EVENTS_SOURCE)
         print(f"wallet logs no new block since {previous['value']}")
-        return [], [], [], True, "", 0, None
+        return [], [], [], [], True, "", 0, None
 
     # Catch up in chunks no larger than lookback_blocks, storing the boundary
     # after each one. A long gap is therefore read, not clamped away, and a chunk
@@ -695,6 +717,7 @@ def _scan_wallet_events(
     approvals: list = []
     moves: list = []
     position_approvals: list = []
+    transfers: list = []
     cursor = first
     chunks = 0
     deadline = time.monotonic() + MAX_SCAN_SECONDS
@@ -707,9 +730,11 @@ def _scan_wallet_events(
             break
         stop = min(cursor + settings.lookback_blocks - 1, to_block)
         try:
-            new_approvals, new_moves, new_position_approvals = scan_wallet_events(
+            result = scan_wallet_events(
                 cfg, token_ids, cursor, stop, deadline=deadline
             )
+            new_approvals, new_moves, new_position_approvals = result[:3]
+            new_transfers = result[3] if len(result) > 3 else []
         except WalletEventsError as exc:
             failures = store.mark_failure(WALLET_EVENTS_SOURCE, str(exc))
             print(
@@ -720,12 +745,13 @@ def _scan_wallet_events(
             # failure is about the range after them, not about what was read.
             # The caller advances the boundary to last_read after delivery.
             last_read = cursor - 1
-            return approvals, moves, position_approvals, False, str(exc), 0, (
+            return approvals, moves, position_approvals, transfers, False, str(exc), 0, (
                 last_read if last_read >= first else None
             )
         approvals.extend(new_approvals)
         moves.extend(new_moves)
         position_approvals.extend(new_position_approvals)
+        transfers.extend(new_transfers)
         cursor = stop + 1
         chunks += 1
 
@@ -758,9 +784,9 @@ def _scan_wallet_events(
     store.mark_success(WALLET_EVENTS_SOURCE)
     print(
         f"wallet logs blocks {first}-{last_read}: {len(approvals)} new approval(s),"
-        f" {len(moves)} position owner change(s)"
+        f" {len(moves)} position owner change(s), {len(transfers)} token transfer(s)"
     )
-    return approvals, moves, position_approvals, True, "", pending, last_read
+    return approvals, moves, position_approvals, transfers, True, "", pending, last_read
 
 
 def _source_parts(source: str) -> tuple[str, int] | None:
@@ -1098,6 +1124,7 @@ def _armed_report(cfg: Config, store: Store, prices_ok: bool):
     report.append(pool_price_status(cfg, store))
     report.append(watchlist_status(cfg, store))
     report.append(gas_status(store))
+    report.append(Armed(RULE_DEGRADED, True))
     _, rate_states = yield_events(
         cfg, store, stored_reads(cfg, store), stored_tbill(store)
     )
