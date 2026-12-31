@@ -145,6 +145,16 @@ same as a missed restore on that one run. A run that leaves an empty database
 does not save it to the cache, so the last good database stays the newest
 entry.
 
+### When the monitor itself is degraded
+
+Rule `monitor_degraded` speaks when more than half of a run's applicable
+sources fail (failed sources times two is greater than the total). It sends one
+critical alert per degraded episode. The episode ends on the first healthy run
+after that alert, which stores a `sources_recovered_at` marker under `poll`; the
+next degraded stretch then speaks once again. A run that reports no source
+health does not fire it. It appears in `monitor status` and the armed-rule list
+like any other rule.
+
 ## The digest
 
     bin/monitor digest                 # send it now, as the 08:00 job does
@@ -219,6 +229,16 @@ transaction was yours.
 * an approval on a position NFT, or an operator approval for every position NFT
 (`ApprovalForAll`). These are critical alerts, as are unlimited token approvals
 and ownership changes; a bounded token approval stays digest tier.
+* a transfer of a token listed in `tokens`, in either direction. One
+  `eth_getLogs` query asks for transfers out of the wallet and one for transfers
+  in, for each tracked token contract. An outgoing transfer worth at least
+  `thresholds.wallet_transfer_min_usd` (default 1 USD) is a critical alert
+  (rule `wallet_token_transfer`); an incoming transfer stays digest tier; a
+  transfer below the dollar line is dust and stays quiet. The message names the
+  token, amount, sender, recipient and transaction. It also says plainly that
+  the program cannot tell whether you signed the transfer. An outgoing transfer
+  of a symbol holds back that run's `wallet_balance_drop` for the same symbol,
+  so one movement is not reported twice.
 
 The default `bsc-dataseed` endpoint refuses `eth_getLogs` outright, which is why
 this block names its own RPC. Public endpoints also refuse a network-wide scan,
@@ -249,10 +269,11 @@ more chances).
 `eth_getLogs` query, not a limit on how much is read. A longer gap is caught up
 in consecutive chunks of that size, and the boundary is stored after each
 chunk, so a long outage is read rather than clamped away. One poll reads at most
-10 chunks, or 100,000 blocks at this lookback. Each chunk sends one `eth_getLogs`
-request per watched token contract and per position id — 11 requests with the
-current config — so one poll sends at most 110 log requests instead of the 330 a
-30-chunk cap allowed. At about 0.45 s per block that is roughly 12 hours of
+10 chunks, or 100,000 blocks at this lookback. Each chunk sends three
+`eth_getLogs` requests per tracked token contract (approvals, transfers out,
+transfers in), two for position approvals, and one per position id — 27
+requests with the current config — so one poll sends at most 270 log requests
+instead of the 810 a 30-chunk cap allowed. At about 0.45 s per block that is roughly 12 hours of
 chain per poll, so a day's backlog catches up in about two hourly polls and a
 week's in about 15. If the backlog is larger, the blocks left are counted as
 pending, named in

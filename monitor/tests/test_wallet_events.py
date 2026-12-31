@@ -63,6 +63,8 @@ def test_scan_names_the_token_and_decodes_the_spender(monkeypatch, cfg):
     def fake_logs(url, address, topics, from_block, to_block, timeout, retries=1):
         calls.append((address, topics, from_block, to_block))
         if address.lower() == cfg.tokens[1].contract.lower():
+            if topics[0] != APPROVAL_TOPIC:
+                return []
             return [
                 {
                     "topics": [
@@ -92,15 +94,17 @@ def test_scan_names_the_token_and_decodes_the_spender(monkeypatch, cfg):
         ]
 
     monkeypatch.setattr("monitor.fetch.wallet_events.rpc.logs", fake_logs)
-    approvals, moves, position_approvals = scan(cfg, [4391533], 10, 20)
+    approvals, moves, position_approvals, transfers = scan(cfg, [4391533], 10, 20)
 
     assert len(approvals) == 1 and approvals[0].symbol == "USDT"
     assert approvals[0].unlimited and approvals[0].spender.lower() == SPENDER.lower()
     assert len(moves) == 1 and moves[0].token_id == 4391533
     assert moves[0].from_addr.lower() == WALLET.lower()
     assert position_approvals == []
-    # Token approvals, two position-manager approval queries, and one transfer.
-    assert len(calls) == 4
+    assert transfers == []
+    # Token approval, token transfer out and in, two position-manager approval
+    # queries, and one position transfer.
+    assert len(calls) == 6
     assert all(c[2:] == (10, 20) for c in calls)
     assert calls[0][0].lower() == cfg.tokens[1].contract.lower()
 
@@ -176,25 +180,33 @@ def test_a_position_owner_change_is_reported_without_claiming_it_was_mine(cfg, s
 
 def test_wallet_rules_are_disarmed_until_a_scan_is_stored(cfg, store):
     states = wallet_events_status(cfg, store)
-    assert [s.armed for s in states] == [False, False, False]
+    assert [s.armed for s in states] == [False, False, False, False]
     assert "no log scan yet" in states[0].reason
 
     store.record_snapshot(SOURCE, "scan_block", 100, "BLOCK", utc_now())
-    assert [s.armed for s in wallet_events_status(cfg, store)] == [True, True, True]
+    assert [s.armed for s in wallet_events_status(cfg, store)] == [
+        True, True, True, True
+    ]
 
     store.mark_failure(SOURCE, "rpc down")
-    assert [s.armed for s in wallet_events_status(cfg, store)] == [False, False, False]
+    assert [s.armed for s in wallet_events_status(cfg, store)] == [
+        False, False, False, False
+    ]
 
 
 def test_a_disabled_scan_disarms_both_rules(cfg, store):
     cfg.wallet_events.enabled = False
     events, states = evaluate(cfg, store, [], None, wallet_scan=(False, "disabled"))
     assert events == []
+    from monitor.rules import RULE_TOKEN_TRANSFER
+
     wallet_states = [
-        s for s in states if s.rule in (RULE_APPROVAL, RULE_POSITION_MOVED, RULE_LP_APPROVAL)
+        s for s in states if s.rule in (
+            RULE_APPROVAL, RULE_POSITION_MOVED, RULE_LP_APPROVAL, RULE_TOKEN_TRANSFER
+        )
     ]
     assert {s.rule for s in wallet_states} == {
-        RULE_APPROVAL, RULE_POSITION_MOVED, RULE_LP_APPROVAL
+        RULE_APPROVAL, RULE_POSITION_MOVED, RULE_LP_APPROVAL, RULE_TOKEN_TRANSFER
     }
     assert all("disabled" in s.reason for s in wallet_states)
 
@@ -206,11 +218,11 @@ def test_the_first_scan_seeds_the_boundary_instead_of_replaying_history(monkeypa
         cli, "scan_wallet_events", lambda *a: pytest.fail("the seeding scan must not query")
     )
 
-    approvals, moves, position_approvals, ok, reason, pending, scanned_to = (
+    approvals, moves, position_approvals, transfers, ok, reason, pending, scanned_to = (
         cli._scan_wallet_events(store, cfg, [])
     )
-    assert (approvals, moves, position_approvals, ok, reason, pending, scanned_to) == (
-        [], [], [], True, "", 0, None
+    assert (approvals, moves, position_approvals, transfers, ok, reason, pending, scanned_to) == (
+        [], [], [], [], True, "", 0, None
     )
     seeded = 500 - cli.HEAD_MARGIN
     assert store.latest_snapshot("scan_block", source=SOURCE)["value"] == seeded
@@ -226,7 +238,7 @@ def test_the_next_scan_reads_only_what_is_new(monkeypatch, cfg, store):
         return [approval()], [], []
 
     monkeypatch.setattr(cli, "scan_wallet_events", fake_scan)
-    approvals, _, _, ok, _, pending, scanned_to = cli._scan_wallet_events(store, cfg, [])
+    approvals, _, _, _, ok, _, pending, scanned_to = cli._scan_wallet_events(store, cfg, [])
     assert ok and len(approvals) == 1 and pending == 0
     # The range stops short of the head for the load-balanced endpoint.
     assert seen["range"] == (501, 600 - cli.HEAD_MARGIN)
@@ -251,7 +263,7 @@ def test_a_long_gap_is_read_in_chunks_instead_of_clamped(monkeypatch, cfg, store
         return [], [], []
 
     monkeypatch.setattr(cli, "scan_wallet_events", fake_scan)
-    _, _, _, ok, _, pending, scanned_to = cli._scan_wallet_events(store, cfg, [])
+    _, _, _, _, ok, _, pending, scanned_to = cli._scan_wallet_events(store, cfg, [])
     stop = 2000 - cli.HEAD_MARGIN
     assert ok and pending == 0 and scanned_to == stop
     cli._commit_wallet_scan(store, scanned_to)
@@ -277,7 +289,7 @@ def test_a_backlog_past_the_per_poll_cap_is_reported_and_resumed(
         return [], [], []
 
     monkeypatch.setattr(cli, "scan_wallet_events", fake_scan)
-    _, _, _, ok, _, pending, scanned_to = cli._scan_wallet_events(store, cfg, [])
+    _, _, _, _, ok, _, pending, scanned_to = cli._scan_wallet_events(store, cfg, [])
     out = capsys.readouterr().out
     assert ok and seen == [(101, 600), (601, 1100)]
     assert pending == (2000 - cli.HEAD_MARGIN) - 1100
@@ -291,7 +303,7 @@ def test_a_backlog_past_the_per_poll_cap_is_reported_and_resumed(
     # The next poll starts at the first block that was left, not at the head,
     # and clearing the backlog records zero pending.
     monkeypatch.setattr(cli, "MAX_CHUNKS_PER_POLL", 10)
-    _, _, _, ok, _, pending, scanned_to = cli._scan_wallet_events(store, cfg, [])
+    _, _, _, _, ok, _, pending, scanned_to = cli._scan_wallet_events(store, cfg, [])
     cli._commit_wallet_scan(store, scanned_to)
     assert ok and pending == 0 and seen[2] == (1101, 1600)
     assert store.latest_snapshot("scan_gap", source=SOURCE)["value"] == 0
@@ -310,7 +322,7 @@ def test_the_default_poll_cap_bounds_a_large_backlog(monkeypatch, cfg, store):
         return [], [], []
 
     monkeypatch.setattr(cli, "scan_wallet_events", fake_scan)
-    _, _, _, ok, _, pending, scanned_to = cli._scan_wallet_events(store, cfg, [])
+    _, _, _, _, ok, _, pending, scanned_to = cli._scan_wallet_events(store, cfg, [])
     cli._commit_wallet_scan(store, scanned_to)
     assert cli.MAX_CHUNKS_PER_POLL == 10
     assert ok and len(seen) == 10
@@ -333,7 +345,7 @@ def test_a_failed_chunk_keeps_what_was_read_and_resumes_at_the_unread_block(
         return [approval()], [], []
 
     monkeypatch.setattr(cli, "scan_wallet_events", flaky)
-    approvals, _, _, ok, reason, pending, scanned_to = cli._scan_wallet_events(store, cfg, [])
+    approvals, _, _, _, ok, reason, pending, scanned_to = cli._scan_wallet_events(store, cfg, [])
     assert not ok and "unreachable" in reason and pending == 0
     assert len(approvals) == 1, "what the first chunk read is still reported"
     assert scanned_to == 600
@@ -345,7 +357,7 @@ def test_a_failed_chunk_keeps_what_was_read_and_resumes_at_the_unread_block(
     monkeypatch.setattr(
         cli, "scan_wallet_events", lambda _cfg, _ids, first, head, deadline=None: (seen.append((first, head)) or ([], [], []))
     )
-    _, _, _, ok, _, _, _ = cli._scan_wallet_events(store, cfg, [])
+    _, _, _, _, ok, _, _, _ = cli._scan_wallet_events(store, cfg, [])
     assert ok and seen[2] == (601, 1100)
 
 
@@ -359,7 +371,7 @@ def test_a_failed_scan_does_not_move_the_boundary_and_the_next_poll_retries_it(
         raise WalletEventsError("publicnode unreachable")
 
     monkeypatch.setattr(cli, "scan_wallet_events", down)
-    _, _, _, ok, reason, _, scanned_to = cli._scan_wallet_events(store, cfg, [])
+    _, _, _, _, ok, reason, _, scanned_to = cli._scan_wallet_events(store, cfg, [])
     assert not ok and "unreachable" in reason and scanned_to is None
     assert store.failures(SOURCE) == 1
     assert store.latest_snapshot("scan_block", source=SOURCE)["value"] == 500
@@ -372,7 +384,7 @@ def test_a_failed_scan_does_not_move_the_boundary_and_the_next_poll_retries_it(
         return [], [], []
 
     monkeypatch.setattr(cli, "scan_wallet_events", fake_scan)
-    _, _, _, ok, _, _, scanned_to = cli._scan_wallet_events(store, cfg, [])
+    _, _, _, _, ok, _, _, scanned_to = cli._scan_wallet_events(store, cfg, [])
     cli._commit_wallet_scan(store, scanned_to)
     assert ok and seen == [(501, 600 - cli.HEAD_MARGIN)]
 
@@ -446,3 +458,98 @@ def test_status_shows_each_positions_share_of_the_portfolio(cfg, capsys):
     assert cli.cmd_status(cfg) == 0
     out = capsys.readouterr().out
     assert "40.0% of portfolio" in out
+
+
+# ------------------------------------------------------------ token transfers
+def transfer_log(direction: str, amount: int, tx: str = "0xfeed", log_index: int = 7) -> dict:
+    other = "0x" + "33" * 20
+    sender = WALLET if direction == "out" else other
+    receiver = other if direction == "out" else WALLET
+    return {
+        "topics": [
+            TRANSFER_TOPIC,
+            "0x" + sender[2:].lower().rjust(64, "0"),
+            "0x" + receiver[2:].lower().rjust(64, "0"),
+        ],
+        "data": "0x" + format(amount, "064x"),
+        "transactionHash": tx,
+        "blockNumber": hex(200),
+        "logIndex": hex(log_index),
+    }
+
+
+def test_scan_reads_tracked_token_transfers_both_ways(monkeypatch, cfg):
+    def fake_logs(url, address, topics, from_block, to_block, timeout, retries=1):
+        if address.lower() != cfg.tokens[1].contract.lower():
+            return []
+        if topics[0] != TRANSFER_TOPIC:
+            return []
+        if len(topics) == 2:
+            return [transfer_log("out", 5 * 10**18)]
+        if len(topics) == 3 and topics[1] is None:
+            return [transfer_log("in", 2 * 10**18, tx="0xbeef", log_index=3)]
+        return []
+
+    monkeypatch.setattr("monitor.fetch.wallet_events.rpc.logs", fake_logs)
+    approvals, moves, position_approvals, transfers = scan(cfg, [], 10, 20)
+
+    assert (approvals, moves, position_approvals) == ([], [], [])
+    assert [(t.symbol, t.direction, t.amount) for t in transfers] == [
+        ("USDT", "out", 5.0),
+        ("USDT", "in", 2.0),
+    ]
+    assert transfers[0].tx == "0xfeed" and transfers[0].log_index == 7
+    assert transfers[0].from_addr.lower() == WALLET.lower()
+    assert transfers[1].to_addr.lower() == WALLET.lower()
+
+
+def test_an_outgoing_transfer_is_critical_and_dust_is_ignored(cfg, store):
+    from monitor.fetch.wallet_events import TokenTransfer
+    from monitor.rules import RULE_TOKEN_TRANSFER
+
+    built = lambda amount, direction="out": TokenTransfer(  # noqa: E731
+        symbol="USDT", direction=direction, from_addr=WALLET,
+        to_addr=SPENDER, amount=amount, tx="0xabc", block=1, log_index=0,
+        observed_at=utc_now(),
+    )
+    quotes = [Quote(symbol="USDT", price=1.0, observed_at=utc_now())]
+    events, _ = evaluate(
+        cfg, store, quotes, None, transfers=[built(0.5), built(5.0)]
+    )
+    assert [(e.rule, e.severity) for e in events] == [(RULE_TOKEN_TRANSFER, "critical")]
+    assert "sent 5 USDT" in events[0].message
+    assert "cannot tell whether this was your transaction" in events[0].message
+
+    store.record_alert(
+        events[0].rule, events[0].severity, events[0].message, events[0].fingerprint
+    )
+    again, _ = evaluate(cfg, store, quotes, None, transfers=[built(5.0)])
+    assert again == [], "the same transfer is not news twice"
+
+    incoming, _ = evaluate(
+        cfg, store, quotes, None, transfers=[built(3.0, "in")]
+    )
+    assert [(e.rule, e.severity) for e in incoming] == [
+        (RULE_TOKEN_TRANSFER, "digest")
+    ]
+    assert "received 3 USDT" in incoming[0].message
+
+
+def test_an_outgoing_transfer_explains_a_balance_drop_once(cfg, store):
+    from monitor.fetch.wallet_events import TokenTransfer
+    from monitor.rules import RULE_TOKEN_TRANSFER, RULE_WALLET_BALANCE_DROP
+
+    quotes = [Quote(symbol="USDT", price=1.0, observed_at=utc_now())]
+    sent = TokenTransfer(
+        symbol="USDT", direction="out", from_addr=WALLET, to_addr=SPENDER,
+        amount=10.0, tx="0xabc", block=1, log_index=0, observed_at=utc_now(),
+    )
+    events, _ = evaluate(
+        cfg, store, quotes, None,
+        balances={"USDT": 90.0},
+        previous_balances={"USDT": (100.0, utc_now())},
+        transfers=[sent],
+    )
+    rules = [e.rule for e in events]
+    assert RULE_TOKEN_TRANSFER in rules
+    assert RULE_WALLET_BALANCE_DROP not in rules
