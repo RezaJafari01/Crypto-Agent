@@ -38,7 +38,12 @@ from .fetch.poolstats import SOURCE as POOL_SOURCE
 from .fetch.poolstats import PoolStats, PoolStatsError, fetch_pool_stats
 from .fetch.prices import PriceFetchError, fetch_prices
 from .fetch.wallet_events import SOURCE as WALLET_EVENTS_SOURCE
-from .fetch.wallet_events import WalletEventsError, latest_block, scan as scan_wallet_events
+from .fetch.wallet_events import (
+    HEAD_MARGIN,
+    WalletEventsError,
+    latest_block,
+    scan as scan_wallet_events,
+)
 from .exchange import ExchangeError, adapter_for
 from .fetch.yields import (
     SOURCE as YIELD_SOURCE,
@@ -80,13 +85,8 @@ LP_SOURCE = "pancake_v3"
 # so the 24h rule compares like with like instead of reading the change as a move.
 PORTFOLIO_BASIS = 2
 
-# eth_getLogs refuses a toBlock past the head of the node that answers it. The
-# configured endpoint is load balanced, so a head read from one node can be ahead
-# of the next: the poll log shows lags of 8 and 18 blocks. Every scan stops short
-# of the head by this many blocks (about 48 seconds of BSC blocks) so its range
-# is one the node answering the log query has already seen; on a 15-minute poll
-# the lost latency is immaterial.
-HEAD_MARGIN = 64
+# HEAD_MARGIN (64 blocks below the head) is defined in fetch/wallet_events.py:
+# the wallet fast lane shares it before waking the poll.
 # One poll reads at most this many lookback-sized eth_getLogs ranges, so a long
 # outage is caught up in chunks rather than one unbounded request. Whatever is
 # left over is reported and read by the next poll. Each chunk sends one

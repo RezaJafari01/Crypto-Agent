@@ -180,6 +180,20 @@ class LpStream:
 
 
 @dataclass
+class WalletStream:
+    """The websocket fast lane for wallet approvals and transfers.
+
+    Runs beside the swap lane on the same socket and wakes the poll when one of
+    the wallet's approval or transfer logs arrives. Silence is measured on
+    frames from the subscription (new blocks included), because a wallet can go
+    a long time without an approval or a transfer.
+    """
+
+    enabled: bool = True
+    silence_fail_minutes: float = 30.0
+
+
+@dataclass
 class ExchangeSettings:
     """An exchange spot account to read, disabled until a read-only key exists.
 
@@ -231,6 +245,7 @@ class Config:
     gas: dict[str, Any] = field(default_factory=dict)
     wallet_events: WalletEvents = field(default_factory=WalletEvents)
     lp_stream: LpStream = field(default_factory=LpStream)
+    wallet_stream: WalletStream = field(default_factory=WalletStream)
     exchange: ExchangeSettings = field(default_factory=ExchangeSettings)
     digest: DigestSettings = field(default_factory=DigestSettings)
     tbill_url: str = "https://fred.stlouisfed.org/graph/fredgraph.csv?id=DTB3"
@@ -664,6 +679,24 @@ def load_config(path: str | os.PathLike | None = None) -> Config:
         silence_fail_minutes=stream_silence,
     )
 
+    # The wallet fast lane ------------------------------------------------
+    # Shares the swap lane's websocket URLs; it only adds its own silence rule.
+    wallet_stream_raw = raw.get("wallet_stream") or {}
+    if not isinstance(wallet_stream_raw, dict):
+        raise ConfigError("wallet_stream must be a mapping")
+    raw_wallet_silence = wallet_stream_raw.get("silence_fail_minutes")
+    wallet_stream_silence = float(
+        WalletStream.silence_fail_minutes
+        if raw_wallet_silence is None
+        else raw_wallet_silence
+    )
+    if wallet_stream_silence <= 0:
+        raise ConfigError("wallet_stream.silence_fail_minutes must be positive")
+    wallet_stream = WalletStream(
+        enabled=bool(wallet_stream_raw.get("enabled", True)),
+        silence_fail_minutes=wallet_stream_silence,
+    )
+
     # Exchange ------------------------------------------------------------
     # Off by default: without a read-only key there is nothing to read, and an
     # enabled-but-misconfigured exchange must fail loudly rather than vanish.
@@ -753,6 +786,7 @@ def load_config(path: str | os.PathLike | None = None) -> Config:
         gas=dict(gas),
         wallet_events=wallet_events,
         lp_stream=lp_stream,
+        wallet_stream=wallet_stream,
         exchange=exchange,
         digest=digest,
         tbill_url=str(yield_raw.get("tbill_url") or Config.tbill_url),

@@ -217,6 +217,45 @@ def test_an_unusable_bill_source_list_is_refused(config_file, monkeypatch, body)
     assert "tbill_sources" in str(exc.value)
 
 
+def test_wallet_stream_defaults_on_with_a_30_minute_silence_rule(config_file, monkeypatch):
+    monkeypatch.setenv("MONITOR_WALLET_ADDRESS", ADDRESS)
+    monkeypatch.setenv("MONITOR_LP_TOKEN_IDS", ",".join(str(i) for i in IDS))
+
+    cfg = load_config(config_file)
+
+    assert cfg.wallet_stream.enabled is True
+    assert cfg.wallet_stream.silence_fail_minutes == 30.0
+
+
+def test_wallet_stream_reads_its_own_silence_rule(config_file, monkeypatch):
+    monkeypatch.setenv("MONITOR_WALLET_ADDRESS", ADDRESS)
+    monkeypatch.setenv("MONITOR_LP_TOKEN_IDS", ",".join(str(i) for i in IDS))
+    config_file.write_text(
+        CONFIG
+        + "\nwallet_stream:\n  enabled: false\n  silence_fail_minutes: 15\n",
+        encoding="utf-8",
+    )
+
+    cfg = load_config(config_file)
+
+    assert cfg.wallet_stream.enabled is False
+    assert cfg.wallet_stream.silence_fail_minutes == 15.0
+
+
+def test_wallet_stream_silence_must_be_positive(config_file, monkeypatch):
+    monkeypatch.setenv("MONITOR_WALLET_ADDRESS", ADDRESS)
+    monkeypatch.setenv("MONITOR_LP_TOKEN_IDS", ",".join(str(i) for i in IDS))
+    config_file.write_text(
+        CONFIG + "\nwallet_stream:\n  silence_fail_minutes: 0\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ConfigError) as exc:
+        load_config(config_file)
+
+    assert "wallet_stream.silence_fail_minutes" in str(exc.value)
+
+
 def test_a_keyed_log_endpoint_comes_from_the_environment(config_file, monkeypatch):
     monkeypatch.setenv("MONITOR_WALLET_ADDRESS", ADDRESS)
     monkeypatch.setenv("MONITOR_LP_TOKEN_IDS", ",".join(str(i) for i in IDS))
