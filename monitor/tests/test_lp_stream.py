@@ -376,6 +376,94 @@ def test_the_trigger_loop_dispatches_once_for_one_crossing(cfg):
     assert calls == [1]
 
 
+def test_the_trigger_loop_counts_swap_frames_and_not_notices(cfg, position):
+    from monitor.fetch.lp_stream import EdgeTrigger, _consume_trigger
+
+    pos = position(tick=8000)
+    trigger = EdgeTrigger(cfg, [pos], min_seconds=300.0)
+    seen = []
+    notice = json.dumps({"jsonrpc": "2.0", "id": 1, "result": "0x1"})
+    frames = [
+        notice,
+        subscription_frame(swap_log(8000)),
+    ]
+    _consume_trigger(
+        FrameSocket(frames), trigger,
+        lambda: "",
+        lambda *_: None,
+        deadline=10.0,
+        idle_seconds=60.0,
+        refresh_at=1e9,
+        clock=ticking_clock(1.0),
+        on_swap=seen.append,
+    )
+    assert len(seen) == 1
+
+
+def test_the_trigger_loop_raises_when_no_swap_arrives_for_too_long(cfg, position):
+    from monitor.fetch.lp_stream import EdgeTrigger, StreamSilent, _consume_trigger
+
+    pos = position(tick=8000)
+    trigger = EdgeTrigger(cfg, [pos], min_seconds=300.0)
+
+    def silence_check(now):
+        if now >= 120.0:
+            raise StreamSilent("no Swap event in 2 min (0 received)")
+
+    with pytest.raises(StreamSilent, match="no Swap event"):
+        _consume_trigger(
+            FrameSocket([]), trigger,
+            lambda: "",
+            lambda *_: None,
+            deadline=1000.0,
+            idle_seconds=300.0,
+            refresh_at=1e9,
+            clock=ticking_clock(30.0),
+            silence_check=silence_check,
+        )
+
+
+class SubscribingQuietSocket:
+    """Accepts the subscription, then pushes nothing at all."""
+
+    def __init__(self):
+        self.replies = [json.dumps({"jsonrpc": "2.0", "id": 1, "result": "0x1"})]
+
+    def send(self, data):
+        pass
+
+    def settimeout(self, seconds):
+        pass
+
+    def recv(self):
+        if self.replies:
+            return self.replies.pop(0)
+        raise WebSocketTimeoutException("timed out")
+
+    def close(self):
+        pass
+
+
+def test_a_silent_trigger_run_ends_with_failure(cfg, position, monkeypatch):
+    """A stream that gets no Swap event must fail, not ping the check green."""
+    from monitor.fetch import lp_stream
+
+    cfg.lp_stream.silence_fail_minutes = 1.0
+    pos = position(tick=8000)
+    monkeypatch.setattr(
+        lp_stream.websocket, "create_connection",
+        lambda *a, **k: SubscribingQuietSocket(),
+    )
+    monkeypatch.setattr(lp_stream, "fetch_positions", lambda _cfg: ([pos], []))
+    lines: list[str] = []
+    result = lp_stream.trigger_watch(
+        cfg, lambda: "", out=lines.append, seconds=600,
+        clock=ticking_clock(31.0),
+    )
+    assert result == 1
+    assert any("no Swap event in 1 min" in line for line in lines)
+
+
 def test_a_keyed_url_is_never_printed(cfg, capsys, monkeypatch):
     from monitor import cli
     from monitor.fetch import lp_stream

@@ -153,6 +153,7 @@ lp_stream:
   connect_seconds: 15
   idle_seconds: 300              # no frame this long across all pools: treat the socket as dead
   refresh_minutes: 30            # re-read the bands this often (an edited edge is not in a log)
+  silence_fail_minutes: 30       # no Swap event this long: end the stream run with failure
 
 # Exchange spot balances. Off until a read-only key exists: no exchange request
 # is made while enabled is false. Kraken is the default because it reports the

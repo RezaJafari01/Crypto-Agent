@@ -88,6 +88,10 @@ class StreamError(Exception):
     """A stream that cannot run as configured. Callers report it, never guess."""
 
 
+class StreamSilent(StreamError):
+    """The stream stayed silent for so long that it is not working at all."""
+
+
 def swap_tick(log: dict) -> int | None:
     """The tick a Swap log reports, or None for anything else the pool emits.
 
@@ -369,15 +373,22 @@ def _consume_trigger(
     idle_seconds: float,
     refresh_at: float,
     clock=time.monotonic,
+    on_swap=None,
+    silence_check=None,
 ) -> bool:
     """Read frames until the socket dies, the window ends or the bands are due.
 
     Returns True when the positions should be re-read, False when the window
     ended. `dispatch()` returns "" on success or a short failure reason.
+    `on_swap(now)` is called for each decoded Swap log so the caller can show
+    that the stream is delivering, and `silence_check(now)` is called on every
+    pass so the caller can end a run that has gone silent for too long.
     """
     last_frame = clock()
     while True:
         now = clock()
+        if silence_check is not None:
+            silence_check(now)
         if now >= refresh_at:
             return True
         if trigger.due(now):
@@ -419,7 +430,10 @@ def _consume_trigger(
         params = message.get("params") if isinstance(message, dict) else None
         if not isinstance(params, dict) or "result" not in params:
             continue                      # a reply, a notice, a ping echo
-        trigger.on_swap(params["result"], clock())
+        log = params["result"]
+        if on_swap is not None and swap_tick(log) is not None:
+            on_swap(clock())
+        trigger.on_swap(log, clock())
 
 
 def trigger_watch(
@@ -437,6 +451,11 @@ def trigger_watch(
     message identical to the poll's own and avoids a second copy of a crossing
     sent by two alert paths. A dead socket costs latency, not coverage: the
     30-minute poll still reads everything.
+
+    The lane shows whether it is receiving Swap events, and a run that receives
+    none for `silence_fail_minutes` ends with a failure. A stream that accepts a
+    subscription and then pushes nothing looks healthy to a heartbeat otherwise,
+    so it must report failure just like a crashed run.
     """
     settings = cfg.lp_stream
     if not settings.enabled:
@@ -451,8 +470,32 @@ def trigger_watch(
     refreshed = 0.0
     backoff = 1.0
     attempt = 0
+    silence_seconds = settings.silence_fail_minutes * 60
+    swaps = 0
+    last_swap = clock()
+    announced = False
+
+    def on_swap_seen(now: float) -> None:
+        nonlocal swaps, last_swap, announced
+        swaps += 1
+        last_swap = now
+        if not announced:
+            announced = True
+            out(f"stream  Swap event received at {utc_now()} ({swaps} this run)")
+
+    def check_silence(now: float) -> None:
+        if now - last_swap >= silence_seconds:
+            raise StreamSilent(
+                f"no Swap event in {settings.silence_fail_minutes:g} min"
+                f" ({swaps} received); the stream is not working"
+            )
 
     while deadline is None or clock() < deadline:
+        try:
+            check_silence(clock())
+        except StreamSilent as exc:
+            out(f"stream  {scrub(exc)}")
+            return 1
         if not pools or clock() - refreshed > settings.refresh_minutes * 60:
             try:
                 positions = _fresh_positions(cfg, out)
@@ -482,6 +525,7 @@ def trigger_watch(
                 header=[f"User-Agent: {USER_AGENT}"],
             )
             _subscribe(ws, pools)
+            announced = False
             out(f"stream  trigger subscribed at {utc_now()} via {safe_url(url)}")
             backoff = 1.0
             attempt = 0
@@ -494,7 +538,12 @@ def trigger_watch(
                 settings.idle_seconds,
                 refreshed + settings.refresh_minutes * 60,
                 clock,
+                on_swap=on_swap_seen,
+                silence_check=check_silence,
             )
+        except StreamSilent as exc:
+            out(f"stream  {scrub(exc)}")
+            return 1
         except StreamError as exc:
             out(f"stream  {safe_url(url)}: {scrub(exc)}; next endpoint in {backoff:.0f}s")
             attempt += 1
@@ -518,6 +567,10 @@ def trigger_watch(
             continue
         _sleep(backoff, deadline)
         backoff = min(backoff * 2, MAX_BACKOFF)
+    out(
+        f"stream  received {swaps} Swap event(s) this run;"
+        f" last {clock() - last_swap:.0f}s ago"
+    )
     return 0
 
 
