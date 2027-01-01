@@ -195,6 +195,29 @@ pushes nothing looks like a calm market and the check stays green. A run shorter
 than that window (`--for 60` for a smoke test) still ends with success; its
 summary line says whether any Swap event arrived.
 
+The same stream run also watches wallet events. On the same socket it
+subscribes to approvals on the token contracts in `tokens`, token transfers to
+and from the wallet, position NFT approvals, operator approvals, position token
+transfers, and `newHeads`. When a matching log arrives, the lane waits until a
+new block reaches the event's block plus the poll's 64-block head margin, then
+wakes the poll, at most once per 300 seconds. That margin is the same one the
+poll's wallet scan stops short of the head by, so the woken poll's scan
+actually includes the event; the poll's existing rules and cooldowns then
+decide what to send. The stream sends no message and needs no new secret: it
+uses `lp_stream.urls` and the same websocket URL secrets.
+
+Each run shows whether wallet events arrive: the first event after a connection
+prints a line naming the kind (token approval, token transfer out or in,
+position approval, operator approval, position transfer), and the run-end
+summary prints the count and how long ago the last one was, or that none
+arrived. Silence is measured on frames, not on wallet events: a wallet can go
+days without an approval or a transfer, so no wallet event is normal. The
+`newHeads` subscription sends a frame every block. If no subscription frame
+arrives for `wallet_stream.silence_fail_minutes` (30 minutes in `config.yaml`),
+the run prints that and fails, so the job goes red and the heartbeat pings
+`/fail`. `wallet_stream.enabled: false` turns this lane off; the swap lane then
+runs as before.
+
 ## Alerts
 
 Alerts go to one Telegram chat. `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` in

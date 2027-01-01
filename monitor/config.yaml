@@ -155,6 +155,24 @@ lp_stream:
   refresh_minutes: 30            # re-read the bands this often (an edited edge is not in a log)
   silence_fail_minutes: 30       # no Swap event this long: end the stream run with failure
 
+# The wallet fast lane. The same websocket run also subscribes to the wallet's
+# approval and transfer logs: approvals on the token contracts in `tokens`,
+# token transfers to or from the wallet, position NFT approvals and operator
+# approvals, and position token transfers. A matching log wakes the poll, so
+# the poll's wallet rules can alert at the next poll run instead of the next
+# 30-minute tick. It uses the same websocket endpoints and URL secrets as
+# lp_stream, sends no message of its own, and keeps the poll as the only alert
+# path.
+#
+# Silence is measured on frames from the subscription, including new blocks: a
+# wallet can go days without an approval or a transfer, so "no wallet event" is
+# normal, not a fault. The newHeads subscription proves the socket is alive. If
+# neither a new block nor a wallet event arrives for silence_fail_minutes, the
+# stream run ends with failure.
+wallet_stream:
+  enabled: true
+  silence_fail_minutes: 30       # no new block or wallet event this long: end the run with failure
+
 # Exchange spot balances. Off until a read-only key exists: no exchange request
 # is made while enabled is false. Kraken is the default because it reports the
 # key's own permissions and is reachable without a VPN from more places. OKX is

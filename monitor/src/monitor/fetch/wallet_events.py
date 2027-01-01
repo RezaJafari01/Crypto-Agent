@@ -32,6 +32,12 @@ APPROVAL_TOPIC = "0x8c5be1e5ebec7d5bd14f71427d1e84f3dd0314c0f7b2291e5b200ac8c7c3
 APPROVAL_FOR_ALL_TOPIC = "0x17307eab39ab6107e8899845ad3d59bd9653f200f220920489ca2b5937696c31"
 TRANSFER_TOPIC = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
 UNLIMITED = 1 << 255
+# The configured log endpoint is load balanced, so a head read from one node
+# can be ahead of the next. Every scan stops short of the head by this many
+# blocks (about 48 seconds of BSC blocks) so its range is one the node
+# answering the log query has already seen. The wallet fast lane uses the same
+# margin before it wakes the poll, so the poll's scan reaches the event.
+HEAD_MARGIN = 64
 
 
 class WalletEventsError(Exception):

@@ -1,10 +1,11 @@
 name: monitor stream
 
-# The swap fast lane, run on GitHub Actions instead of an always-on machine.
-# It holds one websocket subscription to each pool's Swap events and, when a
-# swap moves a position near or across its band edge, dispatches
+# The fast lanes, run on GitHub Actions instead of an always-on machine.
+# One websocket connection subscribes to each pool's Swap events and to the
+# wallet's approval and transfer logs. When a swap moves a position near or
+# across its band edge, or an approval or transfer arrives, it dispatches
 # monitor-alerts.yml right away. It sends no Telegram message and writes no
-# state database: the poll stays the only alert path, so one crossing cannot be
+# state database: the poll stays the only alert path, so one event cannot be
 # announced twice and every cooldown stays in one place.
 #
 # Started by the Cloudflare Worker in cron-worker/ every 5 hours. A run lasts

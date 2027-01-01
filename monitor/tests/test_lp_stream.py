@@ -424,13 +424,23 @@ def test_the_trigger_loop_raises_when_no_swap_arrives_for_too_long(cfg, position
 
 
 class SubscribingQuietSocket:
-    """Accepts the subscription, then pushes nothing at all."""
+    """Answers every subscribe request, then pushes nothing at all."""
 
     def __init__(self):
-        self.replies = [json.dumps({"jsonrpc": "2.0", "id": 1, "result": "0x1"})]
+        self.replies = []
 
     def send(self, data):
-        pass
+        message = json.loads(data)
+        if message.get("method") == "eth_subscribe":
+            self.replies.append(
+                json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": message.get("id"),
+                        "result": f"0x{message.get('id')}",
+                    }
+                )
+            )
 
     def settimeout(self, seconds):
         pass
