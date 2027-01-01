@@ -176,6 +176,7 @@ class LpStream:
     connect_seconds: float = 15.0
     idle_seconds: float = 300.0
     refresh_minutes: float = 30.0
+    silence_fail_minutes: float = 30.0
 
 
 @dataclass
@@ -647,6 +648,11 @@ def load_config(path: str | os.PathLike | None = None) -> Config:
     )
     if stream_refresh <= 0:
         raise ConfigError("lp_stream.refresh_minutes must be positive")
+    stream_silence = float(
+        stream_raw.get("silence_fail_minutes") or LpStream.silence_fail_minutes
+    )
+    if stream_silence <= 0:
+        raise ConfigError("lp_stream.silence_fail_minutes must be positive")
     lp_stream = LpStream(
         enabled=bool(stream_raw.get("enabled", True)),
         urls=cleaned_urls,
@@ -655,6 +661,7 @@ def load_config(path: str | os.PathLike | None = None) -> Config:
         ),
         idle_seconds=stream_idle,
         refresh_minutes=stream_refresh,
+        silence_fail_minutes=stream_silence,
     )
 
     # Exchange ------------------------------------------------------------

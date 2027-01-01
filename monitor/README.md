@@ -185,6 +185,16 @@ accepted a subscription and never sent a frame. Whether the free NodeReal plan
 serves websockets here is not yet tested with the real key. A paid or keyed
 websocket URL in `MONITOR_LP_STREAM_URLS` avoids both.
 
+Each stream run shows whether it receives Swap events. The first Swap after a
+connection prints a line, and a run that ends normally prints how many Swap
+events it saw and how long ago the last one was. If no Swap event arrives for
+`lp_stream.silence_fail_minutes` (30 minutes in `config.yaml`), the run prints
+that and stops with a failure, so the job goes red and its heartbeat step pings
+the `/fail` URL. Without this rule, a node that accepts a subscription and then
+pushes nothing looks like a calm market and the check stays green. A run shorter
+than that window (`--for 60` for a smoke test) still ends with success; its
+summary line says whether any Swap event arrived.
+
 ## Alerts
 
 Alerts go to one Telegram chat. `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` in
