@@ -72,6 +72,8 @@ def config_file(tmp_path, monkeypatch):
     monkeypatch.delenv("MONITOR_LP_TOKEN_IDS", raising=False)
     monkeypatch.delenv("MONITOR_WALLET_EVENTS_RPC_URL", raising=False)
     monkeypatch.delenv("MONITOR_LP_STREAM_URLS", raising=False)
+    monkeypatch.delenv("BSC_RPC_URL", raising=False)
+    monkeypatch.delenv("BSC_RPC_URLS", raising=False)
     path = tmp_path / "config.yaml"
     path.write_text(CONFIG, encoding="utf-8")
     return path
@@ -373,3 +375,111 @@ def test_an_env_override_names_keyed_stream_urls_without_echoing_them(
     assert "MONITOR_LP_STREAM_URLS" in str(exc.value)
     assert "key" not in str(exc.value) or "secret-key-value" not in str(exc.value)
     assert "pass" not in str(exc.value)
+
+
+# ------------------------------------------------------------- rpc failover
+def _with_rpc(config_file, body: str):
+    """The same config with an `rpc:` section appended."""
+    config_file.write_text(CONFIG + "\nrpc:\n" + body, encoding="utf-8")
+    return config_file
+
+
+def test_the_default_rpc_endpoints_are_tried_in_order(config_file, monkeypatch):
+    from monitor.config import DEFAULT_RPC_URLS
+
+    monkeypatch.setenv("MONITOR_WALLET_ADDRESS", ADDRESS)
+    monkeypatch.setenv("MONITOR_LP_TOKEN_IDS", ",".join(str(i) for i in IDS))
+
+    cfg = load_config(config_file)
+
+    assert cfg.rpc_urls == list(DEFAULT_RPC_URLS)
+    assert len(cfg.rpc_urls) > 1
+
+
+def test_a_keyed_rpc_url_goes_first_and_keeps_the_fallbacks(config_file, monkeypatch):
+    from monitor.config import DEFAULT_RPC_URLS
+
+    monkeypatch.setenv("MONITOR_WALLET_ADDRESS", ADDRESS)
+    monkeypatch.setenv("MONITOR_LP_TOKEN_IDS", ",".join(str(i) for i in IDS))
+    keyed = "https://bsc-mainnet.nodereal.io/v1/secret-key-123"
+    monkeypatch.setenv("BSC_RPC_URL", keyed)
+
+    cfg = load_config(config_file)
+
+    assert cfg.rpc_urls[0] == keyed
+    assert cfg.rpc_urls[1:] == list(DEFAULT_RPC_URLS)
+
+
+def test_rpc_urls_in_config_are_read_and_env_urls_go_first(config_file, monkeypatch):
+    monkeypatch.setenv("MONITOR_WALLET_ADDRESS", ADDRESS)
+    monkeypatch.setenv("MONITOR_LP_TOKEN_IDS", ",".join(str(i) for i in IDS))
+    path = _with_rpc(
+        config_file,
+        "  urls:\n    - https://one.example\n    - https://two.example\n",
+    )
+    monkeypatch.setenv("BSC_RPC_URLS", "https://keyed.example, https://one.example")
+
+    cfg = load_config(path)
+
+    assert cfg.rpc_urls == [
+        "https://keyed.example",
+        "https://one.example",
+        "https://two.example",
+    ]
+
+
+def test_a_keyed_rpc_url_in_the_public_config_is_refused(config_file, monkeypatch):
+    monkeypatch.setenv("MONITOR_WALLET_ADDRESS", ADDRESS)
+    monkeypatch.setenv("MONITOR_LP_TOKEN_IDS", ",".join(str(i) for i in IDS))
+    keyed = "https://bsc-mainnet.nodereal.io/v1/secret-key-1234567890abcdef"
+    path = _with_rpc(config_file, f"  urls:\n    - {keyed}\n")
+
+    with pytest.raises(ConfigError) as exc:
+        load_config(path)
+
+    message = str(exc.value)
+    assert "BSC_RPC_URL" in message
+    assert "secret-key-1234567890abcdef" not in message
+
+
+@pytest.mark.parametrize("bad", ["not-a-url", "ws://bsc.example"])
+def test_a_bad_rpc_env_override_is_refused_without_the_value(
+    config_file, monkeypatch, bad
+):
+    monkeypatch.setenv("MONITOR_WALLET_ADDRESS", ADDRESS)
+    monkeypatch.setenv("MONITOR_LP_TOKEN_IDS", ",".join(str(i) for i in IDS))
+    monkeypatch.setenv("BSC_RPC_URL", bad)
+
+    with pytest.raises(ConfigError) as exc:
+        load_config(config_file)
+
+    message = str(exc.value)
+    assert "BSC_RPC_URL" in message
+    assert bad not in message
+
+
+def test_wallet_log_urls_default_to_public_fallbacks(config_file, monkeypatch):
+    from monitor.config import DEFAULT_WALLET_LOG_URLS
+
+    monkeypatch.setenv("MONITOR_WALLET_ADDRESS", ADDRESS)
+    monkeypatch.setenv("MONITOR_LP_TOKEN_IDS", ",".join(str(i) for i in IDS))
+
+    cfg = load_config(config_file)
+
+    assert cfg.wallet_events.rpc_urls == list(DEFAULT_WALLET_LOG_URLS)
+    assert len(cfg.wallet_events.rpc_urls) > 1
+
+
+def test_a_keyed_log_url_goes_first_and_keeps_the_fallbacks(config_file, monkeypatch):
+    from monitor.config import DEFAULT_WALLET_LOG_URLS
+
+    monkeypatch.setenv("MONITOR_WALLET_ADDRESS", ADDRESS)
+    monkeypatch.setenv("MONITOR_LP_TOKEN_IDS", ",".join(str(i) for i in IDS))
+    keyed = "https://bsc-mainnet.nodereal.io/v1/secret-key-123"
+    monkeypatch.setenv("MONITOR_WALLET_EVENTS_RPC_URL", keyed)
+
+    cfg = load_config(config_file)
+
+    assert cfg.wallet_events.rpc_url == keyed
+    assert cfg.wallet_events.rpc_urls[0] == keyed
+    assert cfg.wallet_events.rpc_urls[1:] == list(DEFAULT_WALLET_LOG_URLS)

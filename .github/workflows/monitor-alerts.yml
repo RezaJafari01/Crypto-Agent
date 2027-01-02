@@ -98,9 +98,13 @@ jobs:
           # which is the one failure this workflow cannot report itself. Empty
           # means no ping is tried.
           HEARTBEAT_URL: ${{ secrets.HEARTBEAT_URL }}
-          # Optional: a keyed or archive RPC URL for the wallet-log watch, which
-          # replaces the plain public URL in config.yaml. Empty keeps that URL.
+          # Optional: a keyed or archive RPC URL for the wallet-log watch. It is
+          # tried first, with the public URLs in config.yaml as fallback.
           MONITOR_WALLET_EVENTS_RPC_URL: ${{ secrets.MONITOR_WALLET_EVENTS_RPC_URL }}
+          # Optional: keyed BSC endpoints for balances, lp positions and gas.
+          # Each is tried before the public list in config.yaml.
+          BSC_RPC_URL: ${{ secrets.BSC_RPC_URL }}
+          BSC_RPC_URLS: ${{ secrets.BSC_RPC_URLS }}
         # A run whose every send failed exits non-zero, so a broken alert route
         # shows as a red run instead of a quiet one.
         run: PYTHONPATH=src python -m monitor once

@@ -176,18 +176,18 @@ def _symbols(cfg: Config) -> dict[str, str]:
     return {t.contract.lower(): t.symbol for t in cfg.tokens if t.contract}
 
 
-def _tick_outside(url: str, pool: str, tick: int, timeout: float, retries: int) -> tuple[int, int]:
+def _tick_outside(urls: list[str], pool: str, tick: int, timeout: float, retries: int) -> tuple[int, int]:
     raw = rpc.call(
-        url, "eth_call", [{"to": pool, "data": SEL_TICKS + _word(tick)}, "latest"], timeout, retries
+        urls, "eth_call", [{"to": pool, "data": SEL_TICKS + _word(tick)}, "latest"], timeout, retries
     )[2:]
     return _uint(raw, 2), _uint(raw, 3)
 
 
-def _read_position(cfg: Config, venue: dict, symbols: dict[str, str], url: str,
+def _read_position(cfg: Config, venue: dict, symbols: dict[str, str], urls: list[str],
                    timeout: float, retries: int) -> Position:
     token_id = int(venue["token_id"])
     call = lambda to, data: rpc.call(  # noqa: E731 - one-liner keeps the reads readable
-        url, "eth_call", [{"to": to, "data": data}, "latest"], timeout, retries
+        urls, "eth_call", [{"to": to, "data": data}, "latest"], timeout, retries
     )
 
     # config.yaml names the positions, so a different owner is information, not an
@@ -209,8 +209,8 @@ def _read_position(cfg: Config, venue: dict, symbols: dict[str, str], url: str,
     sqrt_price_x96, tick = _uint(slot0, 0), _int24(slot0, 1)
     global0 = int(call(pool, SEL_FEE_GROWTH_0), 16)
     global1 = int(call(pool, SEL_FEE_GROWTH_1), 16)
-    out_low0, out_low1 = _tick_outside(url, pool, lower, timeout, retries)
-    out_high0, out_high1 = _tick_outside(url, pool, upper, timeout, retries)
+    out_low0, out_low1 = _tick_outside(urls, pool, lower, timeout, retries)
+    out_high0, out_high1 = _tick_outside(urls, pool, upper, timeout, retries)
 
     inside0 = fee_growth_inside(global0, out_low0, out_high0, tick, lower, upper)
     inside1 = fee_growth_inside(global1, out_low1, out_high1, tick, lower, upper)
@@ -244,7 +244,7 @@ def _read_position(cfg: Config, venue: dict, symbols: dict[str, str], url: str,
 
 def fetch_positions(cfg: Config) -> tuple[list[Position], list[str]]:
     """Return (positions, issues). Raises LPFetchError only if nothing could be read."""
-    url = rpc.endpoint()
+    urls = rpc.endpoints(cfg)
     timeout = float(cfg.price_source["timeout_seconds"])
     retries = int(cfg.price_source["retries"])
     symbols = _symbols(cfg)
@@ -255,7 +255,7 @@ def fetch_positions(cfg: Config) -> tuple[list[Position], list[str]]:
 
     for venue in venues:
         try:
-            positions.append(_read_position(cfg, venue, symbols, url, timeout, retries))
+            positions.append(_read_position(cfg, venue, symbols, urls, timeout, retries))
         except rpc.RpcError as exc:
             issues.append(f"#{short_id(int(venue['token_id']))} unavailable as of {utc_now()}: {exc}")
         except LPFetchError as exc:

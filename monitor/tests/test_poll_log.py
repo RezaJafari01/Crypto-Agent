@@ -46,7 +46,7 @@ def test_an_unreadable_position_is_named_without_its_full_id(cfg, monkeypatch):
         {"kind": "lp", "token_id": 4391533},
     ]
     cfg = dataclasses.replace(cfg, venues=venues)
-    monkeypatch.setattr(lp.rpc, "endpoint", lambda: "http://rpc.test")
+    monkeypatch.setattr(lp.rpc, "endpoints", lambda _cfg=None: ["http://rpc.test"])
 
     def read(_cfg, venue, _symbols, _url, _timeout, _retries):
         if venue["token_id"] == 4392016:

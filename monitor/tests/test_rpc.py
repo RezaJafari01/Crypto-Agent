@@ -7,6 +7,13 @@ import pytest
 from monitor.fetch import rpc
 
 
+@pytest.fixture(autouse=True)
+def clean_preferred():
+    rpc.reset_preferred()
+    yield
+    rpc.reset_preferred()
+
+
 class Reply:
     def __init__(self, payload, status=200):
         self.payload = payload
@@ -90,4 +97,89 @@ def test_call_retries_a_rate_limit_error(monkeypatch):
     )
 
     assert rpc.call("https://bsc.example", "eth_blockNumber", [], 5, retries=2) == "0x10"
+    assert len(calls) == 2
+
+
+def test_a_dead_endpoint_hands_the_read_to_the_next(monkeypatch):
+    calls = scripted(
+        monkeypatch,
+        [Reply({}, status=503), Reply({"result": "0x10"})],
+    )
+    urls = ["https://dead.example", "https://alive.example"]
+
+    assert rpc.call(urls, "eth_blockNumber", [], 5, retries=2) == "0x10"
+    assert [url for url, _body in calls] == urls
+
+
+def test_the_endpoint_that_answered_is_used_first_next_time(monkeypatch):
+    calls = scripted(
+        monkeypatch,
+        [Reply({}, status=503), Reply({"result": "0x10"}), Reply({"result": "0x11"})],
+    )
+    urls = ["https://dead.example", "https://alive.example"]
+
+    assert rpc.call(urls, "eth_blockNumber", [], 5) == "0x10"
+    assert rpc.call(urls, "eth_blockNumber", [], 5) == "0x11"
+    assert calls[1][0] == urls[1]
+    assert calls[2][0] == urls[1]
+
+
+def test_dead_endpoint_does_not_burn_its_transport_retries(monkeypatch):
+    calls = scripted(
+        monkeypatch,
+        [
+            Reply({}, status=503),
+            Reply({}, status=503),
+            Reply({"result": "0x10"}),
+        ],
+    )
+    urls = ["https://dead-a.example", "https://dead-b.example", "https://alive.example"]
+
+    assert rpc.call(urls, "eth_blockNumber", [], 5, retries=4) == "0x10"
+    assert [url for url, _body in calls] == urls
+
+
+def test_all_endpoints_failing_reports_no_url(monkeypatch):
+    keyed = "https://rpc.example/v1/secret-key-123"
+    other = "https://other.example/v1/secret-key-456"
+
+    def refuse(url, json=None, timeout=None, headers=None):
+        raise RuntimeError(f"403 Forbidden for url: {url}")
+
+    monkeypatch.setattr(rpc.requests, "post", refuse)
+    monkeypatch.setattr(rpc.time, "sleep", lambda _seconds: None)
+
+    with pytest.raises(rpc.RpcError) as exc:
+        rpc.call([keyed, other], "eth_blockNumber", [], 5, retries=0)
+
+    message = str(exc.value)
+    assert "all 2 endpoints failed" in message
+    assert "RuntimeError" in message
+    assert "secret-key" not in message
+
+
+def test_a_bad_query_does_not_try_the_next_endpoint(monkeypatch):
+    calls = scripted(
+        monkeypatch,
+        [Reply({"error": {"message": "invalid address"}})],
+    )
+
+    with pytest.raises(rpc.RpcError, match="invalid address"):
+        rpc.call(
+            ["https://a.example", "https://b.example"],
+            "eth_call", [], 5, retries=4,
+        )
+    assert len(calls) == 1
+
+
+def test_logs_fail_over_to_the_next_endpoint(monkeypatch):
+    calls = scripted(
+        monkeypatch,
+        [Reply({}, status=403), Reply({"result": []})],
+    )
+
+    assert rpc.logs(
+        ["https://one.example", "https://two.example"],
+        "0xtoken", [], 1, 10, 5, retries=2,
+    ) == []
     assert len(calls) == 2

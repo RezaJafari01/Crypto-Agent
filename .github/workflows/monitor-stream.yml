@@ -58,6 +58,9 @@ jobs:
           # endpoint below is tried first as its websocket twin.
           MONITOR_LP_STREAM_URLS: ${{ secrets.MONITOR_LP_STREAM_URLS }}
           MONITOR_WALLET_EVENTS_RPC_URL: ${{ secrets.MONITOR_WALLET_EVENTS_RPC_URL }}
+          # Optional: the same keyed BSC endpoints the poll tries first.
+          BSC_RPC_URL: ${{ secrets.BSC_RPC_URL }}
+          BSC_RPC_URLS: ${{ secrets.BSC_RPC_URLS }}
           # The workflow's own token, used only to dispatch monitor-alerts.yml.
           # It is masked by GitHub and never printed by the program.
           GITHUB_TOKEN: ${{ github.token }}

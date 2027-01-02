@@ -101,12 +101,24 @@ def _topic_address(topic: str) -> str:
     return "0x" + topic[-40:]
 
 
+def endpoints(settings) -> list[str]:
+    """The log-serving endpoints in order, with the configured URL first."""
+    configured = [
+        str(url).strip()
+        for url in (getattr(settings, "rpc_urls", ()) or ())
+        if str(url).strip()
+    ]
+    if configured:
+        return configured
+    return [settings.rpc_url]
+
+
 def latest_block(settings) -> int:
     """The chain head this scan runs up to, as a number rather than a hex string."""
-    url = settings.rpc_url
+    urls = endpoints(settings)
     timeout = float(settings.timeout_seconds)
     retries = int(settings.retries)
-    raw = rpc.call(url, "eth_blockNumber", [], timeout, retries)
+    raw = rpc.call(urls, "eth_blockNumber", [], timeout, retries)
     return int(raw, 16)
 
 
@@ -200,13 +212,13 @@ def _left(deadline: float | None) -> tuple[float | None, int | None]:
 
 
 def _logs(
-    url: str, address: str, topics: list, from_block: int, to_block: int,
+    urls: list[str], address: str, topics: list, from_block: int, to_block: int,
     timeout: float, retries: int, deadline: float | None,
 ) -> list:
     """One eth_getLogs call whose timeout and retry count fit the scan deadline."""
     left, calls = _left(deadline)
     return rpc.logs(
-        url, address, topics, from_block, to_block,
+        urls, address, topics, from_block, to_block,
         timeout if left is None else min(timeout, left),
         retries if calls is None else min(retries, calls),
     )
@@ -229,7 +241,7 @@ def scan(
     if not cfg.wallet.configured:
         raise WalletEventsError("wallet has no valid bsc address in config.yaml")
 
-    url = settings.rpc_url
+    urls = endpoints(settings)
     timeout = float(settings.timeout_seconds)
     retries = int(settings.retries)
     owner = _owner_word(cfg.wallet.address)
@@ -245,7 +257,7 @@ def scan(
             continue
         try:
             rows = _logs(
-                url, token.contract, [APPROVAL_TOPIC, owner],
+                urls, token.contract, [APPROVAL_TOPIC, owner],
                 from_block, to_block, timeout, retries, deadline,
             )
         except rpc.RpcError as exc:
@@ -261,7 +273,7 @@ def scan(
         ):
             try:
                 rows = _logs(
-                    url, token.contract, topics,
+                    urls, token.contract, topics,
                     from_block, to_block, timeout, retries, deadline,
                 )
             except rpc.RpcError as exc:
@@ -277,7 +289,7 @@ def scan(
     # but carries the token id as the fourth topic instead of a value in data.
     try:
         rows = _logs(
-            url, NFPM, [APPROVAL_TOPIC, owner],
+            urls, NFPM, [APPROVAL_TOPIC, owner],
             from_block, to_block, timeout, retries, deadline,
         )
     except rpc.RpcError as exc:
@@ -302,7 +314,7 @@ def scan(
     # ApprovalForAll lets one operator move every position NFT the wallet owns.
     try:
         rows = _logs(
-            url, NFPM, [APPROVAL_FOR_ALL_TOPIC, owner],
+            urls, NFPM, [APPROVAL_FOR_ALL_TOPIC, owner],
             from_block, to_block, timeout, retries, deadline,
         )
     except rpc.RpcError as exc:
@@ -327,7 +339,7 @@ def scan(
     for token_id in token_ids:
         try:
             rows = _logs(
-                url, NFPM, [TRANSFER_TOPIC, None, None, "0x" + _word(token_id)],
+                urls, NFPM, [TRANSFER_TOPIC, None, None, "0x" + _word(token_id)],
                 from_block, to_block, timeout, retries, deadline,
             )
         except rpc.RpcError as exc:

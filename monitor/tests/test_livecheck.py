@@ -55,7 +55,7 @@ def quiet_checks(monkeypatch, cfg):
     """
     monkeypatch.setattr(livecheck, "load_config", lambda: cfg)
     monkeypatch.setattr(livecheck, "fetch_prices", lambda _cfg: (ONE_PRICE, []))
-    monkeypatch.setattr(livecheck, "check_rpc", lambda: ("ok", "chain 56 at block 1"))
+    monkeypatch.setattr(livecheck, "check_rpc", lambda _cfg: ("ok", "chain 56 at block 1"))
     monkeypatch.setattr(livecheck, "check_wallet_logs", lambda _cfg: ("ok", "0 logs"))
     monkeypatch.setattr(livecheck, "check_tbill", lambda _cfg: ("ok", "3-month bill 3.85%"))
     monkeypatch.setattr(livecheck, "check_positions", lambda _cfg: ("ok", "4 of 4 lp positions read"))
@@ -96,7 +96,7 @@ def test_a_total_price_failure_is_a_failure(monkeypatch, quiet_checks, summary, 
 
 def test_each_failed_check_prints_one_error_line(monkeypatch, quiet_checks, summary, capsys):
     """Two red checks, two annotations, one line each: the run page names both."""
-    monkeypatch.setattr(livecheck, "check_rpc", lambda: ("fail", "rpc answered chain 1"))
+    monkeypatch.setattr(livecheck, "check_rpc", lambda _cfg: ("fail", "rpc answered chain 1"))
     monkeypatch.setattr(
         livecheck, "check_wallet_logs", lambda _cfg: ("fail", "eth_getLogs refused")
     )

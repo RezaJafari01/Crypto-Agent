@@ -29,6 +29,16 @@ wallets:
     address: ""
     label: trust_wallet
 
+# BSC JSON-RPC endpoints for balances, lp positions and gas, tried in order.
+# If one is dead or too busy, the next answers the read instead of the poll
+# failing. Public URLs only: a keyed URL goes in BSC_RPC_URL or BSC_RPC_URLS
+# (comma separated) and is tried first.
+rpc:
+  urls:
+    - https://bsc-dataseed.binance.org
+    - https://bsc-dataseed1.defibit.io
+    - https://bsc-rpc.publicnode.com
+
 venues:
   # Your PancakeSwap v3 positions on BNB Chain. Each is read read-only: pool
   # price, liquidity amounts, uncollected fees, range. The token id is what
@@ -110,11 +120,14 @@ watchlist:
 # token is outside this watch and is not claimed otherwise.
 wallet_events:
   enabled: true
-  # A plain public URL only: a keyed or archive URL goes in the
-  # MONITOR_WALLET_EVENTS_RPC_URL secret and replaces this value when set.
+  # Plain public URLs only, tried in order. A keyed or archive URL goes in the
+  # MONITOR_WALLET_EVENTS_RPC_URL secret and is tried first when set.
   # PublicNode's free endpoint serves eth_getLogs only down to about 9,800
   # blocks behind the head (measured 2026-12-22); deeper ranges get HTTP 403.
-  rpc_url: https://bsc.publicnode.com
+  rpc_urls:
+    - https://bsc.publicnode.com
+    - https://bsc-rpc.publicnode.com
+    - https://bsc.blockrazor.xyz
   # One eth_getLogs query asks for at most this many blocks; publicnode caps
   # a query at 10,000.
   lookback_blocks: 10000

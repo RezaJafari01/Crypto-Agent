@@ -44,6 +44,9 @@ jobs:
           # Optional: the same keyed or archive log endpoint the poll uses, so
           # the live check asks the endpoint the watch depends on.
           MONITOR_WALLET_EVENTS_RPC_URL: ${{ secrets.MONITOR_WALLET_EVENTS_RPC_URL }}
+          # Optional: the same keyed BSC endpoints the poll tries first.
+          BSC_RPC_URL: ${{ secrets.BSC_RPC_URL }}
+          BSC_RPC_URLS: ${{ secrets.BSC_RPC_URLS }}
           # Optional: the same keyed websocket endpoints the swap stream uses.
           MONITOR_LP_STREAM_URLS: ${{ secrets.MONITOR_LP_STREAM_URLS }}
         run: PYTHONPATH=src python -m monitor.livecheck
