@@ -77,12 +77,12 @@ def check_prices(cfg: Config) -> Check:
     return "ok", got
 
 
-def check_rpc() -> Check:
-    """The default endpoint must still be BSC, and must still serve a head."""
-    url = rpc.endpoint()
+def check_rpc(cfg: Config) -> Check:
+    """The endpoint list must still reach BSC, and must still serve a head."""
+    urls = rpc.endpoints(cfg)
     try:
-        chain_hex = rpc.call(url, "eth_chainId", [], TIMEOUT_SECONDS)
-        head_hex = rpc.call(url, "eth_blockNumber", [], TIMEOUT_SECONDS)
+        chain_hex = rpc.call(urls, "eth_chainId", [], TIMEOUT_SECONDS)
+        head_hex = rpc.call(urls, "eth_blockNumber", [], TIMEOUT_SECONDS)
     except rpc.RpcError as exc:
         return "fail", str(exc)
     chain = int(chain_hex, 16)
@@ -114,7 +114,7 @@ def check_wallet_logs(cfg: Config) -> Check:
         head = wallet_events.latest_block(settings)
         owner = "0x" + cfg.wallet.address[2:].lower().rjust(64, "0")
         rows = rpc.logs(
-            settings.rpc_url,
+            wallet_events.endpoints(settings),
             str(token.contract),
             [APPROVAL_TOPIC, owner],
             max(0, head - 64),
@@ -277,7 +277,7 @@ def main() -> int:
 
     results = [
         ("prices", check_prices(cfg)),
-        ("bsc rpc", check_rpc()),
+        ("bsc rpc", check_rpc(cfg)),
         ("wallet logs", check_wallet_logs(cfg)),
         ("t-bill", check_tbill(cfg)),
         ("lp positions", check_positions(cfg)),

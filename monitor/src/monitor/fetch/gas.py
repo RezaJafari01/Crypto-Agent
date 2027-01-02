@@ -62,7 +62,7 @@ def fetch_gas_price(cfg: Config) -> float:
     timeout = float(cfg.price_source["timeout_seconds"])
     retries = int(cfg.price_source["retries"])
     try:
-        raw = rpc.call(rpc.endpoint(), "eth_gasPrice", [], timeout, retries)
+        raw = rpc.call(rpc.endpoints(cfg), "eth_gasPrice", [], timeout, retries)
         wei = int(raw, 16)
     except (rpc.RpcError, ValueError) as exc:
         raise GasFetchError(str(exc)) from None

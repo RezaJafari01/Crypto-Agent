@@ -33,6 +33,24 @@ WALLET_EVENTS_RPC_ENV = "MONITOR_WALLET_EVENTS_RPC_URL"
 # When unset, a NodeReal https log endpoint in WALLET_EVENTS_RPC_ENV is turned
 # into its websocket twin (same key, wss://.../ws/v1/<key>) and tried first.
 LP_STREAM_URLS_ENV = "MONITOR_LP_STREAM_URLS"
+# Plain public BSC endpoints for balances, positions and gas, tried in order.
+# A dead or overloaded endpoint moves to the next one instead of failing the poll.
+DEFAULT_RPC_URLS = (
+    "https://bsc-dataseed.binance.org",
+    "https://bsc-dataseed1.defibit.io",
+    "https://bsc-rpc.publicnode.com",
+)
+# The existing single endpoint override, and a comma-separated list. Both go
+# in front of the config list, so a keyed endpoint is asked first.
+RPC_URL_ENV = "BSC_RPC_URL"
+RPC_URLS_ENV = "BSC_RPC_URLS"
+# Log-serving endpoints for the wallet event scan, tried in order after any
+# keyed URL from the environment.
+DEFAULT_WALLET_LOG_URLS = (
+    "https://bsc.publicnode.com",
+    "https://bsc-rpc.publicnode.com",
+    "https://bsc.blockrazor.xyz",
+)
 # A key named like this in config.yaml is a hard error: secrets belong in .env.
 SECRET_KEY_RE = re.compile(
     r"(api[_-]?key|apikey|secret|private[_-]?key|passphrase|mnemonic|seed[_-]?phrase|bot[_-]?token)",
@@ -157,6 +175,7 @@ class WalletEvents:
 
     enabled: bool = True
     rpc_url: str = "https://bsc.publicnode.com"
+    rpc_urls: list[str] = field(default_factory=lambda: list(DEFAULT_WALLET_LOG_URLS))
     lookback_blocks: int = 2000
     timeout_seconds: float = 20.0
     retries: int = 1
@@ -243,6 +262,7 @@ class Config:
     governance_spaces: list[GovernanceSpace] = field(default_factory=list)
     governance_url: str = "https://hub.snapshot.org/graphql"
     gas: dict[str, Any] = field(default_factory=dict)
+    rpc_urls: list[str] = field(default_factory=lambda: list(DEFAULT_RPC_URLS))
     wallet_events: WalletEvents = field(default_factory=WalletEvents)
     lp_stream: LpStream = field(default_factory=LpStream)
     wallet_stream: WalletStream = field(default_factory=WalletStream)
@@ -283,6 +303,25 @@ def _find_secrets(node: Any, trail: str = "config") -> list[str]:
         for i, v in enumerate(node):
             found.extend(_find_secrets(v, f"{trail}[{i}]"))
     return found
+
+
+def _env_urls(name: str, *, multiple: bool = False) -> list[str]:
+    """http(s) URLs from an environment variable, without echoing its value."""
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return []
+    parts = raw.split(",") if multiple else [raw]
+    urls: list[str] = []
+    for part in parts:
+        candidate = part.strip()
+        if not candidate:
+            continue
+        if not re.match(r"^https?://", candidate):
+            raise ConfigError(f"{name} must be an http(s) URL")
+        urls.append(candidate)
+    if multiple and not urls:
+        raise ConfigError(f"{name} is set but names no URL")
+    return urls
 
 
 def _fraction(raw: dict, key: str, where: str) -> float:
@@ -569,29 +608,46 @@ def load_config(path: str | os.PathLike | None = None) -> Config:
     events_raw = raw.get("wallet_events") or {}
     if not isinstance(events_raw, dict):
         raise ConfigError("wallet_events must be a mapping")
-    config_events_url = str(events_raw.get("rpc_url") or WalletEvents.rpc_url).strip()
-    if not re.match(r"^https?://", config_events_url):
-        raise ConfigError("wallet_events.rpc_url must be an http(s) URL")
-    # config.yaml is public. A query string, user info or a long path segment
-    # (where providers put keys) is refused there; a plain path such as
-    # /bnb/public stays allowed. A keyed URL belongs in the environment secret.
-    parts = urlsplit(config_events_url)
-    if (
-        parts.username
-        or parts.password
-        or parts.query
-        or any(len(segment) >= 20 for segment in parts.path.split("/"))
-    ):
-        raise ConfigError(
-            "wallet_events.rpc_url in config.yaml must not carry a key; "
-            f"set the keyed URL in {WALLET_EVENTS_RPC_ENV} instead"
+    raw_event_urls = events_raw.get("rpc_urls")
+    if raw_event_urls is not None:
+        if isinstance(raw_event_urls, str):
+            raw_event_urls = [raw_event_urls]
+        if not isinstance(raw_event_urls, list) or not raw_event_urls:
+            raise ConfigError("wallet_events.rpc_urls must be a list of http(s) URLs")
+        public_event_urls = [str(entry).strip() for entry in raw_event_urls]
+    else:
+        configured_event_url = events_raw.get("rpc_url")
+        public_event_urls = (
+            [str(configured_event_url).strip()]
+            if configured_event_url is not None
+            else list(DEFAULT_WALLET_LOG_URLS)
         )
-    events_url = config_events_url
-    env_events_url = os.environ.get(WALLET_EVENTS_RPC_ENV, "").strip()
-    if env_events_url:
-        if not re.match(r"^https?://", env_events_url):
-            raise ConfigError(f"{WALLET_EVENTS_RPC_ENV} must be an http(s) URL")
-        events_url = env_events_url
+    cleaned_event_urls: list[str] = []
+    for candidate in public_event_urls:
+        if not re.match(r"^https?://", candidate):
+            raise ConfigError("wallet_events.rpc_url must be an http(s) URL")
+        # config.yaml is public. A query string, user info or a long path segment
+        # (where providers put keys) is refused there; a plain path such as
+        # /bnb/public stays allowed. A keyed URL belongs in the environment secret.
+        parts = urlsplit(candidate)
+        if (
+            parts.username
+            or parts.password
+            or parts.query
+            or any(len(segment) >= 20 for segment in parts.path.split("/"))
+        ):
+            raise ConfigError(
+                "wallet_events.rpc_url in config.yaml must not carry a key; "
+                f"set the keyed URL in {WALLET_EVENTS_RPC_ENV} instead"
+            )
+        if candidate not in cleaned_event_urls:
+            cleaned_event_urls.append(candidate)
+    env_events_urls = _env_urls(WALLET_EVENTS_RPC_ENV)
+    env_events_url = env_events_urls[0] if env_events_urls else ""
+    event_urls = env_events_urls + [
+        url for url in cleaned_event_urls if url not in env_events_urls
+    ]
+    events_url = event_urls[0]
     lookback = int(events_raw.get("lookback_blocks") or WalletEvents.lookback_blocks)
     if not 50 <= lookback <= 100_000:
         raise ConfigError("wallet_events.lookback_blocks must be between 50 and 100000")
@@ -603,10 +659,51 @@ def load_config(path: str | os.PathLike | None = None) -> Config:
     wallet_events = WalletEvents(
         enabled=bool(events_raw.get("enabled", True)),
         rpc_url=events_url,
+        rpc_urls=event_urls,
         lookback_blocks=lookback,
         timeout_seconds=events_timeout,
         retries=max(0, int(events_raw.get("retries", WalletEvents.retries))),
     )
+
+    # BSC JSON-RPC endpoints ----------------------------------------------
+    # The first endpoint that answers serves the read; a dead one moves the
+    # poll to the next instead of failing every chain read. Plain public URLs
+    # live in config.yaml; keyed URLs come from the environment and go first.
+    rpc_raw = raw.get("rpc") or {}
+    if not isinstance(rpc_raw, dict):
+        raise ConfigError("rpc must be a mapping")
+    rpc_list = rpc_raw.get("urls", rpc_raw.get("url"))
+    if isinstance(rpc_list, str):
+        rpc_list = [rpc_list]
+    if rpc_list is None:
+        rpc_list = list(DEFAULT_RPC_URLS)
+    if not isinstance(rpc_list, list) or not rpc_list:
+        raise ConfigError("rpc.urls must be a list of http(s) URLs")
+    cleaned_rpc_urls: list[str] = []
+    for entry in rpc_list:
+        candidate = str(entry).strip()
+        if not re.match(r"^https?://", candidate):
+            raise ConfigError("rpc.urls: each entry must be an http(s) URL")
+        parts = urlsplit(candidate)
+        if (
+            parts.username
+            or parts.password
+            or parts.query
+            or any(len(segment) >= 20 for segment in parts.path.split("/"))
+        ):
+            raise ConfigError(
+                "rpc.urls in config.yaml must not carry a key; set it in "
+                f"{RPC_URL_ENV} or {RPC_URLS_ENV} instead"
+            )
+        if candidate not in cleaned_rpc_urls:
+            cleaned_rpc_urls.append(candidate)
+    env_rpc_urls = _env_urls(RPC_URL_ENV)
+    for candidate in _env_urls(RPC_URLS_ENV, multiple=True):
+        if candidate not in env_rpc_urls:
+            env_rpc_urls.append(candidate)
+    rpc_urls = env_rpc_urls + [
+        url for url in cleaned_rpc_urls if url not in env_rpc_urls
+    ]
 
     # The swap fast lane ------------------------------------------------
     # A websocket subscription to each pool's own Swap events. Its endpoint is
@@ -784,6 +881,7 @@ def load_config(path: str | os.PathLike | None = None) -> Config:
         governance_spaces=governance_spaces,
         governance_url=str(gov_raw.get("url") or Config.governance_url),
         gas=dict(gas),
+        rpc_urls=rpc_urls,
         wallet_events=wallet_events,
         lp_stream=lp_stream,
         wallet_stream=wallet_stream,

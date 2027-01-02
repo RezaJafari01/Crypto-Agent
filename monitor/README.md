@@ -356,10 +356,22 @@ rule stays quiet; the figure is printed by every poll and by `monitor status`.
       lookback_blocks: 10000
       retries: 4
 
-`rpc_url` must be a plain public URL. The loader refuses a query string, user
-info or a path segment of 20+ characters (where providers put keys). Put a keyed
-or archive URL in `MONITOR_WALLET_EVENTS_RPC_URL` instead: a GitHub secret in
-Actions, or a line in `monitor/.env`. When set, it replaces `rpc_url`.
+`rpc_urls` holds plain public URLs, tried in order. The loader refuses a query
+string, user info or a path segment of 20+ characters (where providers put
+keys). Put a keyed or archive URL in `MONITOR_WALLET_EVENTS_RPC_URL` instead: a
+GitHub secret in Actions, or a line in `monitor/.env`. When set, that URL is
+tried first and the public list stays as its fallback. The older single
+`rpc_url` key still works.
+
+Balances, lp positions and gas use `rpc.urls` in `config.yaml`: three public
+BSC endpoints, tried in order. `BSC_RPC_URL` (one URL) or `BSC_RPC_URLS` (comma
+separated) in `.env` or GitHub secrets go in front of that list. When an
+endpoint is dead, too busy or refuses a read, the next endpoint answers, and
+the endpoint that worked is kept for the rest of the run. A bad query such as
+an invalid address fails at once instead of asking every endpoint. Failure text
+never names the URL, so a key in a path stays out of the log. The daily live
+check asks `rpc.urls` for the chain id and head, so a dead first endpoint shows
+up there only when every endpoint fails.
 
 Each poll reads two kinds of event log and turns either into a digest-tier alert:
 
